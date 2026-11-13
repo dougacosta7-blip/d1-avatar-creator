@@ -1,0 +1,50 @@
+{
+  "_comentario": "Exemplo real: rebrand de GL Patch (adesivo) para Glyco Reset (gotas).",
+
+  "_terms": "Trocas principais. Regex, aplicadas EM ORDEM. A marca vem primeiro, senão 'GL Patch' virava 'GL Drops' antes de voce chegar nela.",
+  "terms": [
+    {"find": "\\bG(?:L|eo)\\s*-?\\s*Patch(?:es)?\\b", "replace": "Glyco Reset", "ignorecase": true},
+    {"find": "\\bboxes\\b",  "replace": "bottles"},
+    {"find": "\\bBoxes\\b",  "replace": "Bottles"},
+    {"find": "\\bbox\\b",    "replace": "bottle"},
+    {"find": "\\bBox\\b",    "replace": "Bottle"},
+    {"find": "\\bpatches\\b","replace": "drops"},
+    {"find": "\\bPatches\\b","replace": "Drops"},
+    {"find": "\\bpatch\\b",  "replace": "drops"},
+    {"find": "\\bPatch\\b",  "replace": "Drops"}
+  ],
+
+  "_grammar": "Concordancia DEPOIS da troca. Singular virando plural e o caso comum.",
+  "grammar": [
+    {"find": "\\b(a|one) invisible drops\\b", "replace": "the invisible drops"},
+    {"find": "\\ba drops\\b",        "replace": "drops"},
+    {"find": "\\bone drops\\b",      "replace": "the drops"},
+    {"find": "\\bthis drops\\b",     "replace": "these drops"},
+    {"find": "\\bThis drops\\b",     "replace": "These drops"},
+    {"find": "\\bdrops works\\b",    "replace": "drops work"},
+    {"find": "\\bdrops is\\b",       "replace": "drops are"},
+    {"find": "\\bdrops isn't\\b",    "replace": "drops aren't"},
+    {"find": "\\bdrops doesn't\\b",  "replace": "drops don't"},
+    {"find": "\\bdrops has\\b",      "replace": "drops have"},
+    {"find": "\\bdrops releases\\b", "replace": "drops release"},
+    {"find": "\\bdrops breaks\\b",   "replace": "drops break"},
+    {"find": "\\bdrops automates\\b","replace": "drops automate"}
+  ],
+
+  "_line_overrides": "Reescrita de linha inteira, quando a troca mecanica produz frase sem sentido. A chave e o texto EXATO da transcricao. Mostre estas ao usuario antes de gerar.",
+  "line_overrides": {
+    "Just one invisible patch on your arm.": "Just a few invisible drops under your tongue.",
+    "You stick it on, you forget it, and the nanotechnology takes the wheel.": "You take the drops, you forget it, and the nanotechnology takes the wheel.",
+    "Because it enters through your skin, it skips the stomach acid completely.": "Because it absorbs under your tongue, it skips the stomach acid completely.",
+    "We aren't pouring liquid into bottles anymore.": "We aren't pressing powder into capsules anymore."
+  },
+
+  "_spoken": "Forma FALADA, so para o TTS. Nao afeta a legenda. Use quando a forma longa nao couber no tempo (o relatorio do 'plan' avisa) ou quando o modelo pronunciar mal.",
+  "spoken": {
+    "$127": "one twenty seven dollars",
+    "$254": "two fifty four dollars",
+    "$381": "three eighty one dollars",
+    "$207": "two oh seven dollars",
+    "A1C": "A one C"
+  }
+}

@@ -1,0 +1,55 @@
+D1 AVATAR CREATOR 6.3 - COMO INSTALAR
+======================================
+
+WINDOWS 10/11 (placa NVIDIA, AMD ou nenhuma)
+--------------------------------------------
+1. Extraia o ZIP inteiro numa pasta.
+2. Dê dois cliques em "Instalar no Windows.bat".
+   Se o Windows mostrar "O Windows protegeu o computador", clique em
+   "Mais informações" e depois em "Executar assim mesmo".
+3. O instalador instala o Python 3.12 (se faltar), copia o app, instala as
+   bibliotecas e cria o atalho "D1 Avatar Creator" na Área de Trabalho.
+4. No fim ele pergunta se você quer instalar a parte Local. Pode responder N
+   e instalar depois, pelo próprio app.
+
+MAC
+---
+1. Extraia o ZIP.
+2. Clique com o botão direito em "Instalar no Mac.command" > Abrir > Abrir.
+   Se o macOS disser que o arquivo não pode ser aberto ou que não tem
+   permissão, abra o Terminal, digite  bash  e um espaço, arraste o arquivo
+   para a janela do Terminal e aperte Enter.
+3. Se faltar o Python 3.12, o instalador oficial abre sozinho: clique em
+   Continuar até o fim.
+4. O atalho fica na Mesa ("D1 Avatar Creator") e em Aplicativos do usuário.
+
+O QUE PRECISA DE PLACA DE VÍDEO
+-------------------------------
+Abas HEYGEN (Estúdio, Voz, Traduzir, Limpar fala, Fila, Consumo):
+  rodam na HeyGen, gastam créditos do seu plano e funcionam em qualquer
+  computador. Não usam placa de vídeo.
+
+Abas LOCAL (VSL, Legenda, Demucs):
+  rodam no seu computador, sem gastar crédito. É a "parte Local", de 6 a 10 GB.
+  - NVIDIA: usa a placa (CUDA).
+  - AMD Radeon RX 7000 e RX 9000: usa a placa (ROCm; mantenha o driver
+    Adrenalin atualizado). A transcrição da aba Legenda roda no processador.
+  - Outras placas AMD, Intel ou sem placa: funciona no processador, mais lento.
+  - Mac com Apple Silicon (M1 ou mais novo): usa a GPU da Apple; precisa do
+    Homebrew (https://brew.sh).
+  - Mac Intel: a parte Local não é suportada.
+  Para instalar depois: abra o app, aba VSL, botão "Instalar ambiente".
+
+ATUALIZAR
+---------
+Rode o instalador de novo com o pacote novo. Suas configurações, o login e o
+histórico de consumo são mantidos (ficam na pasta .d1_avatar_creator do seu
+usuário, fora da pasta do app).
+
+DESINSTALAR
+-----------
+Windows: apague a pasta %LOCALAPPDATA%\D1AvatarCreator e o atalho.
+Mac: apague ~/Library/Application Support/D1AvatarCreator, o atalho da Mesa e
+     ~/Applications/D1 Avatar Creator.app.
+Para apagar também as configurações e o login: pasta .d1_avatar_creator do
+seu usuário.
