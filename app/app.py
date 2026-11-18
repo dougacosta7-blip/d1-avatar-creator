@@ -56,12 +56,14 @@ from collections import OrderedDict
 import hashlib
 import datetime
 import io
+import http.client
 import http.server
 import json
 import math
 import os
 import platform
 import queue
+import random
 import re
 import shutil
 import ssl
@@ -91,7 +93,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.3"
+APP_VERSION = "6.4"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -1319,7 +1321,9 @@ def status_video(r: dict) -> dict:
             "page": _dig(r, "video_page_url", default=""),
             # versão com a legenda queimada, quando a HeyGen gera à parte
             "legendado": _dig(r, "captioned_video_url", default="") or "",
-            "error": _dig(r, "failure_message", "error", "message", default="")}
+            "error": _dig(r, "failure_message", "error", "message", default=""),
+            # a resposta inteira, para erros_crus.log (failure_code etc.)
+            "bruto": r}
 
 
 # Ajuste fino de voz. O POST /v3/voices/speech recusa estabilidade, semelhança,
@@ -1716,7 +1720,8 @@ def status_avatar_foto(r: dict) -> dict:
     return {"status": str(d.get("status") or "processing").lower(),
             "error": motivo,
             "engines": [str(x).lower()
-                        for x in (d.get("supported_api_engines") or [])]}
+                        for x in (d.get("supported_api_engines") or [])],
+            "bruto": r}
 
 
 def hash_arquivo(caminho: str) -> str:
@@ -1726,6 +1731,17 @@ def hash_arquivo(caminho: str) -> str:
     with open(caminho, "rb") as f:
         for bloco in iter(lambda: f.read(1 << 20), b""):
             h.update(bloco)
+    return h.hexdigest()
+
+
+def chave_render(audio: str, foto: str, opts: dict) -> str:
+    """Impressão digital de um pedido: o mesmo áudio (pelo conteúdo, mesmo
+    renomeado), a mesma foto (pelo conteúdo) ou o mesmo avatar, e as mesmas
+    opções = o mesmo vídeo pago."""
+    h = hashlib.sha1()
+    h.update(hash_arquivo(audio).encode())
+    h.update(b"|" + str(foto).encode())
+    h.update(b"|" + json.dumps(opts, sort_keys=True, default=str).encode())
     return h.hexdigest()
 
 
@@ -1859,7 +1875,342 @@ def read_account(r: dict) -> dict:
 
 
 class ApiError(RuntimeError):
-    pass
+    """Erro vindo da HeyGen. `status` é o código HTTP (0 quando a recusa veio
+    no corpo de uma ferramenta MCP), `codigo` o error.code da HeyGen e
+    `retry_after` o cabeçalho Retry-After, em segundos."""
+
+    def __init__(self, msg: str = "", status: int = 0, codigo: str = "",
+                 retry_after: float = 0.0, corpo: str = ""):
+        super().__init__(msg)
+        self.status = int(status or 0)
+        self.codigo = str(codigo or "")
+        self.retry_after = float(retry_after or 0.0)
+        # resposta crua INTEIRA da HeyGen (a mensagem acima é cortada); vai
+        # para erros_crus.log quando um render falha
+        self.corpo = str(corpo or "")
+
+
+class ErroDeRede(ApiError):
+    """Sem resposta: timeout, conexão caída."""
+
+
+class SessaoMcpExpirada(ApiError):
+    """O servidor MCP esqueceu a sessão (HTTP 404 com mcp-session-id). Pela
+    especificação o pedido não foi processado: reabrir e repetir é seguro."""
+
+
+class SemAcompanhamento(RuntimeError):
+    """O vídeo já foi pedido, mas a HeyGen parou de responder às consultas.
+    Não é falha: o video_id fica guardado para retomar depois."""
+
+
+class DownloadFalhou(RuntimeError):
+    """O vídeo renderizou (e foi cobrado), mas o arquivo não chegou ao disco.
+    Não é falha do render: o registro fica em "baixar" e o app baixa de novo
+    ao reabrir, sem render novo."""
+
+
+DOWNLOAD_TENTATIVAS = 3
+
+
+class PrazoEsgotado(SemAcompanhamento):
+    """A HeyGen não terminou dentro do prazo de acompanhamento. Não é falha: o
+    vídeo segue pago e rendendo lá, e o app confere de novo mais tarde."""
+
+
+# Prazo de acompanhamento de um render. Ao estourar, o job fica parado (não
+# "Falhou") e o app volta a conferir sozinho, com uma janela curta para não
+# segurar a fila (o worker é um só) por mais 90 minutos.
+PRAZO_RENDER_S = 5400            # 1ª vez: 90 min
+PRAZO_RECONFERIR_S = 600         # cada reconferência: 10 min
+RECONFERIR_APOS_S = 900          # espera entre o fim de uma e a próxima
+RECONFERIR_MAX = 8               # depois disso, fica para a retomada ao reabrir
+
+
+# Consultas seguidas sem resposta antes de parar de acompanhar um vídeo já
+# pedido. Cada consulta já repete 3 vezes; com a espera crescente entre elas
+# (5, 10, ... até 60 s), 12 consultas dão uns 8 minutos de rede fora.
+SEM_RESPOSTA_MAX = 12
+
+
+def _ler_erro_heygen(corpo: str) -> tuple:
+    """(code, message) do formato {"error": {"code", "message"}} da HeyGen."""
+    try:
+        j = json.loads(corpo)
+    except (ValueError, TypeError):
+        return "", ""
+    err = j.get("error") if isinstance(j, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("code") or ""), str(err.get("message") or "")
+    return "", ""
+
+
+def _retry_after(headers) -> float:
+    try:
+        v = headers.get("Retry-After") if headers is not None else None
+        return max(0.0, float(v)) if v else 0.0
+    except (TypeError, ValueError):
+        return 0.0          # formato de data HTTP: fica com a espera própria
+
+
+# Recusas que não melhoram repetindo: conteúdo, crédito, foto, permissão.
+ERRO_DEFINITIVO_TXT = ("content_policy", "content policy", "nsfw", "moderation",
+                       "insufficient", "credit", "quota", "no detectable face",
+                       "no face", "face not", "avatar_not_usable", "not eligible",
+                       "unsupported", "not support", "unauthorized", "forbidden",
+                       "not_found", "not found")
+ERRO_TRANSITORIO_TXT = ("rate limit", "rate_limit", "too many requests", "429",
+                        "timed out", "timeout", "temporarily", "try again",
+                        "service unavailable", "bad gateway", "gateway timeout",
+                        "resource_not_ready", "request_in_progress")
+# 409 na HeyGen = resource_not_ready ou request_in_progress: os dois passam
+ERRO_TRANSITORIO_HTTP = (408, 409, 425, 429, 500, 502, 503, 504)
+
+
+def tipo_de_erro(exc: BaseException) -> str:
+    """'transitorio' (repetir pode dar certo), 'sessao' (reabrir o MCP) ou
+    'definitivo'. Decide pelo código HTTP quando existe; o texto só conta
+    quando a recusa veio no corpo de uma ferramenta MCP. Sem pista nenhuma,
+    'definitivo': na dúvida, não repetir."""
+    if isinstance(exc, SessaoMcpExpirada):
+        return "sessao"
+    if isinstance(exc, (ErroDeRede, TimeoutError, ConnectionError,
+                        http.client.HTTPException, urllib.error.URLError)):
+        return "transitorio"
+    if isinstance(exc, AuthError):
+        return "definitivo"
+    st = getattr(exc, "status", 0)
+    if st:
+        return "transitorio" if st in ERRO_TRANSITORIO_HTTP else "definitivo"
+    m = str(exc).lower()
+    if any(x in m for x in ERRO_DEFINITIVO_TXT):
+        return "definitivo"
+    if any(x in m for x in ERRO_TRANSITORIO_TXT):
+        return "transitorio"
+    return "definitivo"
+
+
+def erro_curto(exc: BaseException, n: int = 70) -> str:
+    return (str(exc) or type(exc).__name__)[:n]
+
+
+def repetir(fn, *, tentativas: int = 3, base: float = 2.0, teto: float = 60.0,
+            prazo: float = 0.0, pode=None, dormir=time.sleep):
+    """Chama fn() de novo em erro transitório, com espera exponencial (2, 4 s,
+    com variação) e respeitando o Retry-After. `prazo` (time.time() absoluto,
+    0 = sem prazo) é conferido antes de cada nova tentativa: se a espera passa
+    dele, desiste com o último erro. Use só onde repetir não tem efeito
+    colateral (consulta de status, saldo)."""
+    pode = pode or (lambda e: tipo_de_erro(e) == "transitorio")
+    for n in range(1, tentativas + 1):
+        try:
+            return fn()
+        except Exception as e:
+            if n == tentativas or not pode(e):
+                raise
+            espera = max(getattr(e, "retry_after", 0.0) or 0.0,
+                         min(teto, base * (2 ** (n - 1))) * random.uniform(0.8, 1.2))
+            if prazo and time.time() + espera >= prazo:
+                raise
+            dormir(espera)
+
+
+# Registro em disco dos vídeos já pedidos: o que foi cobrado sobrevive ao app
+# fechar, travar ou perder a rede. Um registro por job (chave = Job.uid):
+#   enviado            pedido aceito, rendendo (é o que o app retoma)
+#   baixar             pronto na HeyGen e consumo anotado; falta o arquivo
+#   pronto             MP4 no disco (campo "saida")
+#   falhou / cancelado fim; não retoma
+RENDERS_FILE = CFG_DIR / "renders.json"
+RENDERS_MAX = 400                 # os mais antigos saem primeiro
+RETOMAR_MAX_S = 7 * 86400         # pedido com mais de 7 dias não é retomado
+# RLock: gravar_render segura a trava e lê pelo mesmo caminho de ler_renders
+_TRAVA_RENDERS = threading.RLock()
+
+
+def _guardar_renders_corrompido() -> bool:
+    """Tira o renders.json que não abre do caminho, sem apagar: vira
+    renders.bad (ou renders-<data>.bad, se já houver um .bad guardado).
+    Devolve False se não deu para mover; aí ninguém pode gravar por cima."""
+    destino = RENDERS_FILE.with_suffix(".bad")
+    if destino.exists():
+        destino = CFG_DIR / f"renders-{time.strftime('%Y%m%d-%H%M%S')}.bad"
+    try:
+        os.replace(RENDERS_FILE, destino)
+        return True
+    except OSError:
+        return False
+
+
+def _carregar_renders(para_gravar: bool = False) -> dict | None:
+    """O conteúdo de renders.json, ou None quando o arquivo existe mas não deu
+    para lê-lo AGORA (bloqueado, sem permissão). None quer dizer: não grave,
+    senão o histórico se perde.
+
+    JSON corrompido: na leitura comum devolve {} e não mexe no arquivo. Só
+    quem vai gravar (para_gravar=True) guarda o corrompido como .bad antes de
+    recomeçar vazio; se não der para mover, devolve None e ninguém grava."""
+    with _TRAVA_RENDERS:
+        try:
+            bruto = RENDERS_FILE.read_bytes()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            return None
+        try:
+            d = json.loads(bruto.decode("utf-8"))
+            if isinstance(d, dict):
+                return d
+        except ValueError:            # inclui JSON e UTF-8 inválidos
+            pass
+        if not para_gravar:
+            return {}
+        return {} if _guardar_renders_corrompido() else None
+
+
+def ler_renders() -> dict:
+    """Só lê: nunca renomeia, move ou apaga o arquivo."""
+    return _carregar_renders() or {}
+
+
+# Só um processo do app retoma os vídeos de renders.json: com duas janelas
+# abertas, as duas baixariam o mesmo vídeo e anotariam o consumo duas vezes.
+# A trava é do sistema (msvcrt/fcntl) sobre renders.lock e fica presa ao
+# arquivo aberto: some sozinha quando o processo termina, mesmo numa queda,
+# então não sobra trava velha para limpar.
+RENDERS_LOCK = CFG_DIR / "renders.lock"
+_TRAVA_INSTANCIA: dict = {"arquivo": None}
+
+
+def pegar_trava_retomada() -> bool:
+    """True se este processo ficou (ou já estava) com a retomada."""
+    if _TRAVA_INSTANCIA["arquivo"] is not None:
+        return True
+    f = None
+    try:
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        f = open(RENDERS_LOCK, "a+")
+        if WINDOWS:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        return False
+    _TRAVA_INSTANCIA["arquivo"] = f      # aberto até soltar ou o processo sair
+    return True
+
+
+def soltar_trava_retomada() -> None:
+    """Devolve a retomada (no logout): outra janela, ou este processo no
+    próximo login, pode pegar. Sem trava na mão, não faz nada."""
+    f = _TRAVA_INSTANCIA["arquivo"]
+    if f is None:
+        return
+    _TRAVA_INSTANCIA["arquivo"] = None
+    try:
+        if WINDOWS:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass                              # fechar abaixo também solta
+    try:
+        f.close()
+    except OSError:
+        pass
+
+
+ERROS_CRUS = CFG_DIR / "erros_crus.log"
+ERROS_CRUS_MAX = 5 * 1024 * 1024        # acima disso, o atual vira .log.1
+_TRAVA_ERROS_CRUS = threading.Lock()
+
+
+def registrar_erro_cru(evento: dict) -> None:
+    """Uma linha JSON por falha de render em erros_crus.log, com o que a HeyGen
+    devolveu SEM tradução: status HTTP, código, corpo inteiro e, quando o render
+    falha depois de aceito, a resposta inteira do status. A tela continua com
+    o erro_amigavel; este arquivo guarda o original para conferir a causa."""
+    try:
+        linha = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **evento},
+                           ensure_ascii=False, default=str)
+        with _TRAVA_ERROS_CRUS:
+            CFG_DIR.mkdir(parents=True, exist_ok=True)
+            if ERROS_CRUS.exists() and ERROS_CRUS.stat().st_size > ERROS_CRUS_MAX:
+                os.replace(ERROS_CRUS, ERROS_CRUS.with_suffix(".log.1"))
+            with open(ERROS_CRUS, "a", encoding="utf-8") as f:
+                f.write(linha + "\n")
+    except Exception:
+        pass
+
+
+def erro_cru_da_excecao(exc: BaseException) -> dict:
+    """O que uma exceção da HeyGen traz de cru: tipo, status, código, corpo
+    inteiro e a mensagem (cortada) que o app tinha."""
+    return {"excecao": type(exc).__name__,
+            "status_http": getattr(exc, "status", 0) or None,
+            "codigo": getattr(exc, "codigo", "") or None,
+            "corpo": getattr(exc, "corpo", "") or None,
+            "mensagem": str(exc)}
+
+
+_DIAG_RENDERS = {"avisado": False}
+
+
+def _avisar_falha_renders(uid: str, motivo: str) -> None:
+    """Uma linha no diagnostico.log quando renders.json não pôde ser gravado.
+    No máximo uma vez por sessão: se o disco está com problema, cada job
+    escreveria a mesma linha."""
+    if _DIAG_RENDERS["avisado"]:
+        return
+    _DIAG_RENDERS["avisado"] = True
+    try:
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(CFG_DIR / "diagnostico.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} renders.json não "
+                    f"gravado (job {uid}): {motivo[:200]}\n")
+    except Exception:
+        pass
+
+
+def gravar_render(uid: str, **campos) -> None:
+    """Junta os campos ao registro do job e grava de forma atômica (arquivo
+    temporário + os.replace): app fechando no meio não corrompe o registro."""
+    if not uid:
+        return
+    with _TRAVA_RENDERS:
+        d = _carregar_renders(para_gravar=True)
+        if d is None:
+            # ilegível agora: não sobrescreve
+            _avisar_falha_renders(uid, "arquivo existente não pôde ser lido")
+            return
+        reg = dict(d.get(uid) or {})
+        reg.update({k: v for k, v in campos.items() if v is not None})
+        reg.setdefault("criado", time.time())
+        reg["ts"] = time.time()
+        d[uid] = reg
+        if len(d) > RENDERS_MAX:
+            velhos = sorted(d, key=lambda k: d[k].get("ts", 0))
+            for k in velhos[:len(d) - RENDERS_MAX]:
+                d.pop(k, None)
+        try:
+            CFG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = RENDERS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False,
+                                      default=str), "utf-8")
+            os.replace(tmp, RENDERS_FILE)
+        except Exception as e:
+            _avisar_falha_renders(uid, f"{type(e).__name__}: {e}")
 
 
 class _LoteRecusado(RuntimeError):
@@ -1886,6 +2237,29 @@ def _dig(obj, *keys, default=None):
     return default
 
 
+def recusa_do_avatar6_na_imagem(exc: BaseException) -> bool:
+    """A HeyGen recusou o pedido do Avatar 6 direto da foto pelo FORMATO (motor
+    ou campo que a rota de imagem não aceita): nada foi criado, e vale tentar
+    o caminho antigo, criando o avatar da foto. Recusa de conteúdo, rosto ou
+    crédito não conta (falharia igual), e erro de rede ou 5xx também não (o
+    pedido pode ter sido aceito: tentar de novo cobraria duas vezes)."""
+    if isinstance(exc, (ErroDeRede, SessaoMcpExpirada, AuthError, TimeoutError,
+                        ConnectionError, http.client.HTTPException,
+                        urllib.error.URLError)):
+        return False
+    st = getattr(exc, "status", 0)
+    if st and st not in (400, 422):
+        return False
+    m = str(exc).lower()
+    if any(x in m for x in ("face", "content_policy", "content policy", "nsfw",
+                            "moderation", "credit", "insufficient", "quota")):
+        return False
+    return any(x in m for x in ("engine", "avatar-6", "avatar_6",
+                                "motion_expressiveness", "motionexpressiveness",
+                                "extra inputs", "not permitted",
+                                "additional properties", "unexpected"))
+
+
 def montar_video_payload(*, aspect: str, resolution: str, title: str,
                          avatar_id: str = "", image_asset_id: str = "",
                          audio_asset_id: str = "", expressiveness: str = "",
@@ -1893,10 +2267,11 @@ def montar_video_payload(*, aspect: str, resolution: str, title: str,
                          legenda: str = "", motor: str = "avatar_iv") -> dict:
     """Corpo de um pedido de vídeo (serve para REST, MCP e lote).
 
-    Foto nova vai como `type: image` — a HeyGen anima a foto direto no Avatar
-    IV, sem criar avatar. Avatar da conta vai como `type: avatar` com o motor
-    explícito (sem ele o MCP escolheria o Avatar 6 Turbo). Expressividade e
-    motion valem para foto (nova ou photo avatar).
+    Foto nova vai como `type: image` — a HeyGen anima a foto direto, sem criar
+    avatar, no Avatar IV ou no Avatar 6 (create_video_from_image aceita os
+    dois; o Avatar V não aceita imagem e fica no IV). Avatar da conta vai como
+    `type: avatar` com o motor explícito (sem ele o MCP escolheria o Avatar 6
+    Turbo). Expressividade e motion valem para foto (nova ou photo avatar).
     Avatar 6: a expressão vai dentro de `engine` (`motion_expressiveness`), o
     campo antigo `expressiveness` é recusado e a resolução é sempre 1080p (720p
     e 4k são recusados pela API; 2k não existe no MCP).
@@ -1923,10 +2298,27 @@ def montar_video_payload(*, aspect: str, resolution: str, title: str,
             body["engine"]["motion_expressiveness"] = EXPR_AVATAR_6.get(
                 expressiveness, "default")
     else:
-        # foto nova: o modo `image` não tem escolha de motor (sempre Avatar IV)
-        motor = ENGINE
         body["type"] = "image"
         body["image"] = {"type": "asset_id", "asset_id": image_asset_id}
+        if motor in AVATAR_6:
+            # Avatar 6 direto da foto. Esquema ao vivo do MCP (17/11/2026):
+            # create_video_from_image aceita engine heygen-avatar-6(-turbo),
+            # sem reference_look_id, e manda o movimento pelo campo de cima
+            # (motionExpressiveness); o mesmo valor vai dentro do engine para
+            # não depender de qual dos dois a HeyGen lê. motion_prompt segue
+            # aceito ("Avatar 6 ... follows it"). Na REST a rota de imagem não
+            # tem engine: a recusa leva ao fallback (_avatar_da_foto).
+            expr = EXPR_AVATAR_6.get(expressiveness, "default")
+            body["resolution"] = "1080p"
+            body["engine"] = {"type": motor, "motion_expressiveness": expr}
+            body["motion_expressiveness"] = expr
+        else:
+            # Avatar IV (o Avatar V não aceita imagem: cai aqui também). O
+            # motor vai EXPLÍCITO: sem engine, create_video_from_image usa o
+            # Avatar 6 Turbo (esquema ao vivo, 17/11/2026), com outro preço e
+            # outra moderação.
+            motor = ENGINE
+            body["engine"] = {"type": ENGINE}
     # o Avatar V e o Avatar 6 recusam o campo antigo de expressividade
     if expressiveness and motor == ENGINE:
         body["expressiveness"] = expressiveness
@@ -1998,7 +2390,8 @@ class HeyGen:
                     txt = r.read().decode("utf-8", "ignore")
                 break
             except urllib.error.HTTPError as e:
-                corpo = e.read().decode("utf-8", "ignore")[:400]
+                inteiro = e.read().decode("utf-8", "ignore")
+                corpo = inteiro[:400]
                 if e.code == 401 and self.kind == "oauth" and self.cred:
                     if tentativa == 1:
                         try:
@@ -2006,10 +2399,16 @@ class HeyGen:
                                 continue       # repete uma vez com o token novo
                         except AuthError:
                             pass
-                    raise ApiError(SESSAO_EXPIROU) from None
-                raise ApiError(f"HTTP {e.code}: {corpo}") from None
+                    raise ApiError(SESSAO_EXPIROU, status=401,
+                                   corpo=inteiro) from None
+                codigo, _msg = _ler_erro_heygen(inteiro)
+                raise ApiError(f"HTTP {e.code}: {corpo}", status=e.code,
+                               codigo=codigo, retry_after=_retry_after(e.headers),
+                               corpo=inteiro) from None
             except urllib.error.URLError as e:
-                raise ApiError(f"sem conexão: {e.reason}") from None
+                raise ErroDeRede(f"sem conexão: {e.reason}") from None
+            except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
+                raise ErroDeRede(f"sem resposta: {erro_curto(e)}") from None
         try:
             return json.loads(txt) if txt else {}
         except json.JSONDecodeError:
@@ -2175,8 +2574,10 @@ class HeyGen:
         return status_avatar_foto(self._req(
             "GET", f"/v3/avatars/looks/{look_id}", timeout=60))
 
-    def video_status(self, video_id: str) -> dict:
-        return status_video(self._req("GET", f"/v3/videos/{video_id}", timeout=45))
+    def video_status(self, video_id: str, prazo: float = 0.0) -> dict:
+        # consulta: repetir não tem efeito colateral
+        return status_video(repetir(lambda: self._req(
+            "GET", f"/v3/videos/{video_id}", timeout=45), prazo=prazo))
 
     # -- vozes -------------------------------------------------------------
     def voices(self, engine: str = "", limit: int = 100,
@@ -2274,10 +2675,86 @@ class HeyGen:
         return resposta_fala(r)
 
 
+def mp4_completo(caminho) -> bool:
+    """Confere a estrutura do MP4 sem decodificar nada: as caixas de topo
+    (ftyp, moov, mdat...) precisam cobrir o arquivo inteiro, sem sobra, e moov
+    e mdat têm que existir. Um download cortado no meio quebra essa cadeia."""
+    try:
+        tam = os.path.getsize(caminho)
+        vistos, pos = set(), 0
+        with open(caminho, "rb") as f:
+            while pos < tam:
+                f.seek(pos)
+                cab = f.read(8)
+                if len(cab) < 8:
+                    return False
+                n, tipo = int.from_bytes(cab[:4], "big"), cab[4:8]
+                if n == 1:                    # tamanho de 64 bits a seguir
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        return False
+                    n = int.from_bytes(ext, "big")
+                elif n == 0:                  # caixa vai até o fim do arquivo
+                    n = tam - pos
+                if n < 8:
+                    return False
+                vistos.add(tipo)
+                pos += n
+        return pos == tam and b"moov" in vistos and b"mdat" in vistos
+    except OSError:
+        return False
+
+
 def download(url: str, dest: str, timeout: int = 900) -> None:
+    """Baixa para <dest>.part e só renomeia quando chegou tudo: um download
+    interrompido não deixa um MP4 truncado com cara de pronto, e um arquivo
+    bom que já estava em `dest` só é trocado por um completo.
+
+    Confere o Content-Length quando o servidor manda. `timeout` é o limite do
+    download inteiro (mínimo 10 min); cada leitura espera até 120 s."""
+    parte = str(dest) + ".part"
     req = urllib.request.Request(url, headers=with_browser_headers({}))
-    with urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f, 1024 * 512)
+    limite = time.monotonic() + max(float(timeout), 600.0)
+    try:
+        try:
+            with urlopen(req, timeout=min(timeout, 120)) as r, \
+                    open(parte, "wb") as f:
+                try:
+                    esperado = int(r.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    esperado = 0
+                recebido = 0
+                while True:
+                    bloco = r.read(1 << 19)
+                    if not bloco:
+                        break
+                    f.write(bloco)
+                    recebido += len(bloco)
+                    if time.monotonic() > limite:
+                        raise ErroDeRede("o download passou do tempo máximo")
+        except urllib.error.HTTPError as e:
+            raise ApiError(f"download: HTTP {e.code}", status=e.code) from None
+        except urllib.error.URLError as e:
+            raise ErroDeRede(f"download sem conexão: {e.reason}") from None
+        except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            raise ErroDeRede(f"download cortado: {erro_curto(e)}") from None
+        if esperado and recebido != esperado:
+            raise ErroDeRede(f"download incompleto: {recebido} de {esperado} bytes")
+        if recebido == 0:
+            raise ErroDeRede("download vazio")
+        # MP4: confere a estrutura antes de dar o nome final. Pega o corte que
+        # o Content-Length não pega (servidor sem o cabeçalho, ou que anuncia
+        # o tamanho errado). SRT e outros arquivos não passam por aqui.
+        if str(dest).lower().endswith(".mp4") and not mp4_completo(parte):
+            raise ErroDeRede(f"download cortado: o MP4 chegou incompleto "
+                             f"({recebido} bytes)")
+        os.replace(parte, dest)           # atômico no mesmo disco
+    except BaseException:
+        try:
+            os.remove(parte)
+        except OSError:
+            pass
+        raise
 
 
 # ----------------------------------------------------------------------------
@@ -2304,7 +2781,9 @@ CALLBACK_PORTS = (53682, 53683, 49721, 8723)
 
 
 class AuthError(RuntimeError):
-    pass
+    def __init__(self, msg: str = "", status: int = 0):
+        super().__init__(msg)
+        self.status = int(status or 0)
 
 
 def _http_json(url: str, body=None, headers=None, method=None, timeout=45):
@@ -2530,6 +3009,10 @@ class McpClient:
         self.next_id = 0
         self.tools: dict[str, dict] = {}
         self.lock = threading.Lock()
+        # uma reabertura de sessão por vez: quem chega depois vê a sessão nova
+        self._trava_sessao = threading.Lock()
+        # renovação em andamento (uma chamada de rede para todas as threads)
+        self._renovando: threading.Event | None = None
 
     # -- transporte --------------------------------------------------------
     def _token(self) -> str:
@@ -2544,11 +3027,11 @@ class McpClient:
                         pass
         return self.cred.get("access_token", "")
 
-    def _post(self, payload: dict, timeout=300) -> dict:
+    def _post(self, payload: dict, timeout=300, token: str | None = None) -> dict:
         hdrs = {
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
-            "authorization": f"Bearer {self._token()}",
+            "authorization": f"Bearer {token if token is not None else self._token()}",
             "mcp-protocol-version": "2025-06-18",
         }
         if self.session:
@@ -2570,15 +3053,25 @@ class McpClient:
                 raw = r.read().decode("utf-8", "ignore")
                 ctype = r.headers.get("content-type", "")
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "ignore")[:300]
+            inteiro = e.read().decode("utf-8", "ignore")
+            detail = inteiro[:300]
             if "1010" in detail or "browser's signature" in detail:
                 raise ApiError("a HeyGen bloqueou a conexão do app "
-                               "(proteção do site)") from None
+                               "(proteção do site)", status=e.code,
+                               corpo=inteiro) from None
             if e.code in (401, 403):
-                raise AuthError(f"acesso recusado ({e.code})") from None
-            raise ApiError(f"MCP HTTP {e.code}: {detail}") from None
+                raise AuthError(f"acesso recusado ({e.code})", status=e.code) from None
+            if e.code == 404 and self.session:
+                raise SessaoMcpExpirada("a sessão MCP expirou no servidor",
+                                        status=404, corpo=inteiro) from None
+            codigo, _msg = _ler_erro_heygen(inteiro)
+            raise ApiError(f"MCP HTTP {e.code}: {detail}", status=e.code,
+                           codigo=codigo, retry_after=_retry_after(e.headers),
+                           corpo=inteiro) from None
         except urllib.error.URLError as e:
-            raise ApiError(f"sem conexão com o MCP: {e.reason}") from None
+            raise ErroDeRede(f"sem conexão com o MCP: {e.reason}") from None
+        except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            raise ErroDeRede(f"o MCP não respondeu: {erro_curto(e)}") from None
 
         if not raw.strip():
             return {}
@@ -2604,11 +3097,83 @@ class McpClient:
             msg = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
         if params is not None:
             msg["params"] = params
-        r = self._post(msg, timeout=timeout)
+        r: dict = {}
+        for tentativa in (1, 2):
+            token = self._token()
+            sessao = self.session
+            try:
+                r = self._post(msg, timeout=timeout, token=token)
+                break
+            except SessaoMcpExpirada:
+                # 404 de sessão: o pedido não foi processado, repetir é seguro
+                if tentativa == 2 or method == "initialize":
+                    raise
+                self._reabrir(sessao)
+            except AuthError as e:
+                # 401: recusado antes de processar; renova uma vez e repete
+                if tentativa == 2 or getattr(e, "status", 0) != 401 \
+                        or not self._renovar_apos_401(token):
+                    raise
         if isinstance(r, dict) and r.get("error"):
             err = r["error"]
-            raise ApiError(str(err.get("message") or err)[:300])
+            raise ApiError(str(err.get("message") or err)[:300],
+                           corpo=json.dumps(r, ensure_ascii=False, default=str))
         return (r or {}).get("result", {})
+
+    def _renovar_apos_401(self, token_usado: str) -> bool:
+        """Token recusado antes do prazo: renova uma vez para todas as threads.
+
+        A trava só protege a leitura e a troca de self.cred; a chamada de rede
+        (refresh_login) roda sem ela. Quem chega com a renovação em andamento
+        espera o resultado em vez de gastar o refresh_token de novo (duas
+        renovações com o mesmo refresh_token derrubam a sessão)."""
+        with _TRAVA_TOKEN:
+            if self.cred.get("access_token") != token_usado:
+                return True                  # outra thread já trocou
+            espera = self._renovando
+            if espera is None:
+                self._renovando = threading.Event()
+                cred = dict(self.cred)
+        if espera is not None:
+            espera.wait(timeout=60)
+            with _TRAVA_TOKEN:
+                return self.cred.get("access_token") != token_usado
+        novo = None
+        try:
+            novo = refresh_login(cred)       # rede, fora da trava
+        except AuthError:
+            pass
+        finally:
+            with _TRAVA_TOKEN:
+                if novo is not None:
+                    self.cred = novo
+                fim, self._renovando = self._renovando, None
+            fim.set()
+        if novo is None:
+            return False
+        try:
+            self.on_refresh(novo)
+        except Exception:
+            pass
+        return True
+
+    def _inicializar(self) -> None:
+        self._rpc("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": APP_NAME, "version": APP_VERSION},
+        }, timeout=60)
+        self._notify("notifications/initialized")
+
+    def _reabrir(self, sessao_velha: str) -> None:
+        """O servidor esqueceu a sessão: começa outra. Uma thread por vez; quem
+        chega depois e já encontra uma sessão diferente da que falhou só usa a
+        nova. A lista de ferramentas já carregada continua valendo."""
+        with self._trava_sessao:
+            if self.session and self.session != sessao_velha:
+                return
+            self.session = ""
+            self._inicializar()
 
     def _notify(self, method: str, params: dict | None = None):
         msg = {"jsonrpc": "2.0", "method": method}
@@ -2621,12 +3186,7 @@ class McpClient:
 
     # -- handshake ---------------------------------------------------------
     def connect(self) -> None:
-        self._rpc("initialize", {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": APP_NAME, "version": APP_VERSION},
-        }, timeout=60)
-        self._notify("notifications/initialized")
+        self._inicializar()
         self.tools = {}
         cursor = None
         for _ in range(10):
@@ -2658,7 +3218,8 @@ class McpClient:
         if res.get("isError"):
             txt = " ".join(c.get("text", "") for c in res.get("content", [])
                            if isinstance(c, dict))
-            raise ApiError(txt[:300] or "a ferramenta retornou erro")
+            raise ApiError(txt[:300] or "a ferramenta retornou erro",
+                           corpo=json.dumps(res, ensure_ascii=False, default=str))
         if isinstance(res.get("structuredContent"), dict):
             return res["structuredContent"]
         out: dict = {}
@@ -2861,6 +3422,7 @@ class HeyGenMcp:
                 "status": str(_dig(v, "status", default="processing")).lower(),
                 "error": str(_dig(v, "failure_message", "error", "message",
                                   default="")),
+                "bruto": v,                   # o item inteiro, para erros_crus.log
             })
         return out
 
@@ -2868,9 +3430,11 @@ class HeyGenMcp:
         self._tentar(("delete_video",), [{"videoId": video_id},
                                          {"video_id": video_id}])
 
-    def video_status(self, video_id: str) -> dict:
-        return status_video(self._tentar(("get_video",), [{"videoId": video_id},
-                                                          {"video_id": video_id}]))
+    def video_status(self, video_id: str, prazo: float = 0.0) -> dict:
+        # consulta: repetir não tem efeito colateral
+        return status_video(repetir(lambda: self._tentar(
+            ("get_video",), [{"videoId": video_id}, {"video_id": video_id}]),
+            prazo=prazo))
 
     # -- lipsync: troca o áudio de um vídeo pronto e refaz a boca -----------
     def lipsync(self, video_asset: str, audio_asset: str, mode: str = "speed",
@@ -4245,6 +4809,28 @@ class Job:
     started: float = 0.0
     eta: float = 0.0
     custo_real: float = 0.0        # diferença de saldo medida depois do render
+    # pedido e cobrado, mas a HeyGen parou de responder: nem pronto nem falho
+    sem_acompanhamento: bool = False
+    # renderizou e foi cobrado, mas o MP4 não chegou: nem pronto nem falho
+    download_pendente: bool = False
+    # identidade estável: chave do registro em renders.json
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
+    dur: float = 0.0               # duração do áudio processado (s)
+    retomado: bool = False         # veio de renders.json: só acompanha e baixa
+    uso_registrado: bool = False   # o consumo deste vídeo já foi anotado
+    chave: str = ""                # chave_render(): mesmo pedido = mesma chave
+    interrompido: bool = False     # logout com o vídeo já pago: parar de acompanhar
+    # o usuário confirmou "Cancelar mesmo assim" num vídeo já pago: é o único
+    # cancelamento que vale depois do envio (o app apaga o vídeo na HeyGen)
+    excluir_na_heygen: bool = False
+    prazo_s: float = 0.0           # prazo deste acompanhamento (0 = PRAZO_RENDER_S)
+    reconferencias: int = 0        # quantas vezes o app já voltou a conferir
+
+    @property
+    def parado(self) -> bool:
+        """Pedido e cobrado, mas parado do lado de cá (sem resposta da HeyGen
+        ou download que não chegou): aviso âmbar, não "Falhou"."""
+        return self.sem_acompanhamento or self.download_pendente
 
 
 # --- motores de voz ----------------------------------------------------------
@@ -5258,6 +5844,7 @@ class Tooltip:
     def __init__(self, widget, text: str, delay: int = 350, largura: int = 300):
         self.widget, self.text, self.delay, self.largura = widget, text, delay, largura
         self.win = None
+        self._lbl = None                 # rótulo do balão aberto (set_text atualiza)
         self._job = None
         for seq, fn in (("<Enter>", self._enter), ("<Leave>", self._leave),
                         ("<ButtonPress>", self._leave)):
@@ -5267,7 +5854,20 @@ class Tooltip:
                 pass
 
     def set_text(self, text: str):
+        """Troca o texto. Vazio esvazia de verdade: cancela o balão que ia abrir
+        e fecha o que está aberto. Com o balão aberto, o texto novo aparece
+        nele na hora (sem isso ficava o número velho até tirar o mouse)."""
+        if text == self.text:
+            return
         self.text = text
+        if not text:
+            self._cancel()
+            self._hide()
+        elif self.win is not None and self._lbl is not None:
+            try:
+                self._lbl.configure(text=text)
+            except Exception:
+                self._hide()
 
     def _enter(self, _e=None):
         self._cancel()
@@ -5298,13 +5898,14 @@ class Tooltip:
             except Exception:
                 pass
             win.configure(bg=cor(BORDER))
-            tk.Label(win, text=self.text, bg=cor(GLASS), fg=cor(TXT), font=(FONTE, 11),
-                     wraplength=self.largura, justify="left", padx=10,
-                     pady=7).pack(padx=1, pady=1)
+            lbl = tk.Label(win, text=self.text, bg=cor(GLASS), fg=cor(TXT),
+                           font=(FONTE, 11), wraplength=self.largura,
+                           justify="left", padx=10, pady=7)
+            lbl.pack(padx=1, pady=1)
             win.geometry(f"+{x}+{y}")
-            self.win = win
+            self.win, self._lbl = win, lbl
         except Exception:
-            self.win = None
+            self.win, self._lbl = None, None
 
     def _hide(self):
         if self.win is not None:
@@ -5312,7 +5913,7 @@ class Tooltip:
                 self.win.destroy()
             except Exception:
                 pass
-            self.win = None
+        self.win, self._lbl = None, None
 
 def ic_lbl(master, name, size=18, color=TXT, pad=(0, 7)):
     """Rótulo só com ícone. A caixa fica maior que o ícone para não cortar."""
@@ -5963,6 +6564,16 @@ class App(ctk.CTk):
         self.voice_play_btns: dict = {}  # id da voz -> botão ▷/❚❚ da linha
         self.tmpdir = Path(tempfile.mkdtemp(prefix="pvs_"))
         self._thumb_sem = threading.Semaphore(4)
+        self._retomada_feita = False     # renders.json lido uma vez por sessão
+        # Avatar 6 com foto nova vai direto pela imagem; vira False (nesta
+        # sessão) se a HeyGen recusar esse caminho, e aí o app cria o avatar
+        self._a6_foto_direto = True
+        # o que a fila está fazendo agora, para o logout só soltar a trava da
+        # retomada quando nada mais estiver rodando
+        self._trava_fila = threading.Lock()
+        self._rodando = None             # item do worker em andamento
+        self._baixando = 0               # downloads de lote em thread própria
+        self._soltar_pendente = False    # logout pediu, falta a fila parar
 
         # aba VSL
         self.vsl_env = VslEnv()
@@ -6279,6 +6890,15 @@ class App(ctk.CTk):
                 linha.place(relx=0.5, rely=1.0, relwidth=0.8, anchor="s")
                 self.nav_btns[key] = (b, ic)
                 self.nav_lines[key] = linha
+        # A aba Fila muda de texto ("FILA" -> "FILA (2 · 1!)"), mas a largura
+        # mínima da janela é calculada no login, com "FILA" puro. Na janela
+        # mínima a contagem empurrava as últimas abas para fora (a AJUDA
+        # sumia). O botão já nasce com a largura do rótulo mais longo
+        # previsto, então o mínimo calculado já conta com ele e nada se mexe
+        # quando a contagem aparece.
+        self._fila_fonte = f_mono(11)
+        self._fila_largura = self._fila_fonte.measure("FILA (99 · 9!)") + 10
+        self.nav_btns["fila"][0].configure(width=self._fila_largura)
 
     def _aba_hover(self, key: str, dentro: bool):
         b, _ic = self.nav_btns[key]
@@ -9713,6 +10333,7 @@ class App(ctk.CTk):
         self.after(0, self._paint_account)
         threading.Thread(target=self._load_voices, daemon=True).start()
         self.after(0, self._recalc)
+        self.after(800, self._retomar_pendentes)
 
     def _paint_account(self):
         self.dot.configure(text_color=GREEN)
@@ -9763,6 +10384,16 @@ class App(ctk.CTk):
     def _logout(self):
         self.api = None
         self.auth_kind = ""
+        # Para a fila ANTES de devolver a retomada: o que não saiu é cancelado
+        # (zero crédito) e o que já foi pago para de ser acompanhado aqui. A
+        # trava só é solta quando o worker e os downloads de lote param; até
+        # lá outra janela não pega os mesmos vídeos. No próximo login (desta
+        # janela ou de outra) _retomar_pendentes pega a trava de novo.
+        self._parar_fila()
+        with self._trava_fila:
+            self._soltar_pendente = True
+        self._talvez_soltar_trava()
+        self._retomada_feita = False
         self.minhas_vozes = []
         self.catalogo = {}
         self.voice = None
@@ -10659,8 +11290,8 @@ class App(ctk.CTk):
 
     def _motor_efetivo(self) -> str:
         """Com avatar da conta vale o motor escolhido. Com foto nova, o Avatar 6
-        também vale (o app cria um avatar com a foto antes de renderizar); o
-        Avatar V não aceita foto nova e cai no Avatar IV."""
+        também vale (vai direto pela imagem; se a HeyGen recusar, o app cria um
+        avatar com a foto); o Avatar V não aceita foto nova e cai no Avatar IV."""
         if not hasattr(self, "motor_group"):
             return ENGINE
         motor = MOTOR_API.get(self.cfg.get("motor", ""), ENGINE)
@@ -10707,9 +11338,8 @@ class App(ctk.CTk):
         nome = ENGINE_LABEL.get(motor, motor)
         if not conta and motor not in AVATAR_6:
             self.motor_hint.configure(
-                text="Foto nova no Avatar IV é animada direto, sem criar avatar. "
-                     "No Avatar 6, o app cria um avatar com a foto na sua conta "
-                     "e renderiza nele. O Avatar V só funciona com um avatar da "
+                text="Foto nova no Avatar IV e no Avatar 6 é animada direto, sem "
+                     "criar avatar. O Avatar V só funciona com um avatar da "
                      "conta.",
                 text_color=TXT_DIM)
         elif motor != ENGINE and a and not aceita:
@@ -10734,11 +11364,11 @@ class App(ctk.CTk):
                      "saldo e passa a usar a taxa real.")
             resto = (" Sai sempre em 1080p, um vídeo por vez. Looks antigos "
                      "podem ser recusados." if conta else
-                     " Com foto nova, o app primeiro cria um avatar com ela na "
-                     "sua conta (uma vez por foto; nas próximas reaproveita) e "
-                     "renderiza nele. Se a HeyGen cobrar pela criação, o valor "
-                     "aparece medido na aba Consumo. Sai sempre em 1080p, um "
-                     "vídeo por vez.")
+                     " Com foto nova, a foto é animada direto, sem criar avatar. "
+                     "Se a HeyGen recusar esse caminho, o app cria um avatar com "
+                     "a foto na sua conta (uma vez por foto) e renderiza nele; "
+                     "o custo da criação aparece medido na aba Consumo. Sai "
+                     "sempre em 1080p, um vídeo por vez.")
             self.motor_hint.configure(text=qual + preco + resto,
                                       text_color=AMBER)
         else:
@@ -11007,6 +11637,7 @@ class App(ctk.CTk):
     def _registrar_uso(self, job: "Job", segundos: float, creditos: int,
                        real: float = 0.0):
         registros = self.cfg.setdefault("usage", [])
+        job.uso_registrado = True
         registros.append({"ts": time.time(),
                           "engine": job.opts.get("motor", ENGINE),
                           "credits": creditos, "credits_real": round(real, 1),
@@ -11998,12 +12629,38 @@ class App(ctk.CTk):
         pronto = self.avatar_conta["id"] if conta else ""
         rotulo_foto = self.avatar_conta["nome"] if conta else self.photo
 
+        # Dedupe: o mesmo pedido (áudio, foto/avatar e opções) não entra de
+        # novo enquanto o anterior está vivo. Isso pega o duplo clique em
+        # GERAR e o "Adicionar à fila" repetido. Job parado (sem resposta ou
+        # download pendente) também conta: o vídeo dele já foi cobrado.
+        try:
+            id_foto = pronto or hash_arquivo(self.photo)
+        except OSError:
+            self._say("Não achei o arquivo da foto.", err=True)
+            return
+        vivas = {j.chave for j in self.jobs
+                 if j.chave and not (j.done or j.failed or j.cancelled)}
         new: list[Job] = []
+        repetidos = 0
         for a in self.audios:
+            try:
+                chave = chave_render(a, id_foto, opts)
+            except OSError:
+                self._say(f"Não achei o áudio {Path(a).name}.", err=True)
+                continue
+            if chave in vivas:
+                repetidos += 1
+                continue
+            vivas.add(chave)          # o mesmo áudio duas vezes na lista
             self.job_n += 1
             new.append(Job(n=self.job_n, photo=rotulo_foto, audio=a,
                            opts=dict(opts), avatar_pronto=pronto,
-                           label=Path(a).name))
+                           label=Path(a).name, chave=chave))
+        if not new:
+            if repetidos:
+                self._say("Esse pedido já está na fila: nada foi enviado de novo.",
+                          err=True)
+            return
         for j in new:
             self.jobs.append(j)
             self._add_job_row(j)
@@ -12144,16 +12801,55 @@ class App(ctk.CTk):
         job.row = (row, st, btn, ic)
 
     def _tick(self):
-        pend = sum(1 for j in self.jobs if not j.done and not j.failed)
+        # Duas contas na aba, porque "pendente" virou duas coisas:
+        #   andando = esperando a vez, enviando, renderizando ou baixando
+        #   parados = já cobrados, mas parados aqui (sem resposta da HeyGen,
+        #             download que não chegou ou logout): pedem atenção, não
+        #             clique em Gerar
+        # FILA (2) · FILA (2 · 1!) · FILA (1!)
+        # cancelado (logout ou Cancelar antes do envio) não anda mais; se o
+        # envio terminou depois e ele virou parado, conta como parado
+        andando = sum(1 for j in self.jobs
+                      if not (j.done or j.failed or j.parado or j.cancelled))
+        parados = sum(1 for j in self.jobs
+                      if j.parado and not j.done and not j.failed)
         b, ic = self.nav_btns["fila"]
-        b.configure(text="FILA" + (f" ({pend})" if pend else ""))
+        partes = ([str(andando)] if andando else []) + (
+            [f"{parados}!"] if parados else [])
+        rotulo = "FILA" + (f" ({' · '.join(partes)})" if partes else "")
+        b.configure(text=rotulo)
+        # Rótulo maior que a largura reservada (ex.: "FILA (123 · 45!)"): o
+        # botão cresce e a largura mínima da janela é recalculada, senão as
+        # últimas abas saem da tela. Só cresce: encolher a cada contagem
+        # faria a barra pular.
+        precisa = self._fila_fonte.measure(rotulo) + 10
+        if precisa > self._fila_largura:
+            self._fila_largura = precisa
+            b.configure(width=precisa)
+            self._ajustar_altura_minima()
+        if getattr(self, "_fila_dica", None) is None:
+            self._fila_dica = Tooltip(b, "")
+        dica = []
+        if andando:
+            dica.append(f"{andando} em andamento ou esperando a vez.")
+        if parados:
+            dica.append(f"{parados} parado(s): já cobrado(s), sem resposta da "
+                        "HeyGen, download pendente ou parado no logout. Não "
+                        "gere de novo: o app retoma no próximo login ou ao "
+                        "reabrir.")
+        self._fila_dica.set_text(" ".join(dica))
         for j in self.jobs:
             if not j.row:
                 continue
             _row, st, btn, icl = j.row
+            # cancelado (só j.cancelled) aparece como encerrado, em vermelho;
+            # cancelado que virou parado (o envio terminou depois) fica âmbar
+            encerrado = j.failed or (j.cancelled and not j.parado)
             if j.done:
                 name, col = "check", GREEN
-            elif j.failed:
+            elif j.parado and not j.failed:
+                name, col = "warn", AMBER
+            elif encerrado:
                 name, col = "warn", RED
             else:
                 name, col = "loader", TXT_DIM
@@ -12165,7 +12861,11 @@ class App(ctk.CTk):
                     j.bar.set(1.0)
                     j.bar.configure(progress_color=GREEN)
                     j.pct_lbl.configure(text="100%", text_color=GREEN)
-                elif j.failed:
+                elif j.parado and not j.failed:
+                    self._bar_parada(j)
+                    j.bar.configure(progress_color=AMBER)
+                    j.pct_lbl.configure(text="", text_color=AMBER)
+                elif encerrado:
                     self._bar_parada(j)
                     j.bar.set(0)
                     j.bar.configure(progress_color=RED)
@@ -12187,7 +12887,7 @@ class App(ctk.CTk):
             if j.page_url and j.web_btn is not None and \
                     not j.web_btn.winfo_ismapped():
                 j.web_btn.pack(pady=(0, 3))
-            if (j.done or j.failed) and j.cancel_btn is not None \
+            if (j.done or encerrado) and j.cancel_btn is not None \
                     and j.cancel_btn.winfo_ismapped():
                 j.cancel_btn.pack_forget()
             if not btn.winfo_ismapped():
@@ -12245,8 +12945,9 @@ class App(ctk.CTk):
         if job.done or job.failed or job.cancelled:
             return
         if not job.enviado:
+            # só cancelled, como no logout: se o envio estava no ar, o checa()
+            # vira interrupção e a mensagem abaixo é trocada pela verdadeira
             job.cancelled = True
-            job.failed = True
             job.status = "Cancelado antes de enviar — nenhum crédito usado"
             self._say("Cancelado. Nada foi enviado à HeyGen, zero crédito.")
             self._bar_parada(job)
@@ -12275,19 +12976,41 @@ class App(ctk.CTk):
         linha.pack(pady=18)
 
         def confirmar():
+            job.excluir_na_heygen = True     # antes de cancelled: checa() lê os dois
             job.cancelled = True
             job.status = "Cancelando..."
             win.destroy()
 
             def work():
-                try:
-                    if job.video_id and self.api:
+                # Só é cancelado de verdade se o vídeo SAIU da HeyGen. Sem id
+                # (lote que ainda não informou), sem login ou com o delete
+                # recusado, o vídeo continua pago lá: vira interrompido, o
+                # registro segue "enviado" e o próximo login retoma, em vez
+                # de ficar pago e sem dono.
+                erro = ""
+                if not job.video_id:
+                    erro = "a HeyGen ainda não informou o id do vídeo"
+                elif not self.api:
+                    erro = "sem conexão com a conta"
+                else:
+                    try:
                         self.api.delete_video(job.video_id)
+                    except Exception as exc:
+                        erro = erro_curto(exc, 60)
+                if not erro:
+                    gravar_render(job.uid, estado="cancelado")  # apagado: não retomar
                     job.status = "Cancelado — vídeo apagado na HeyGen"
-                except Exception as exc:
-                    err = str(exc)[:60]
-                    job.status = f"Cancelado aqui; na HeyGen não deu ({err})"
-                job.failed = True
+                else:
+                    job.excluir_na_heygen = False
+                    job.interrompido = True
+                    job.sem_acompanhamento = True   # antes do worker: o texto abaixo fica
+                    if job.video_id:
+                        gravar_render(job.uid, erro=f"cancelar: apagar na HeyGen "
+                                                    f"falhou ({erro})")
+                    job.status = (f"Não deu para apagar na HeyGen ({erro}). O vídeo "
+                                  "segue pago lá: não gere de novo. O app volta a "
+                                  "acompanhar no próximo login ou ao reabrir, ou "
+                                  "abra pelo botão HeyGen")
                 self.after(0, lambda: (self._bar_parada(job),
                                        job.cancel_btn.pack_forget()
                                        if job.cancel_btn is not None else None))
@@ -12315,9 +13038,84 @@ class App(ctk.CTk):
         self.toast.configure(text=msg, text_color=RED if err else GREEN)
 
     # -- worker ------------------------------------------------------------
+    def _parar_fila(self):
+        """Logout: nada novo sai e nada pago fica sem dono.
+        · não enviado (esperando ou preparando): cancela; zero crédito.
+        · já enviado (pago): só para de acompanhar. O registro segue
+          "enviado" e o próximo login (desta janela ou de outra) retoma."""
+        for j in self.jobs:
+            if j.done or j.failed or j.cancelled or j.parado:
+                continue
+            if j.enviado:
+                j.interrompido = True
+            else:
+                # só cancelled: se o envio estava no ar e terminar agora, o
+                # checa() transforma em interrupção (sem "Falhou", retomável)
+                j.cancelled = True
+                j.status = "Cancelado no logout: nada foi enviado à HeyGen"
+
+    def _agendar_reconferencia(self, job: Job, motivo: str):
+        """Prazo estourado: o job fica parado (âmbar, registro "enviado") e o
+        app confere de novo sozinho daqui a RECONFERIR_APOS_S, com janela curta.
+        Depois de RECONFERIR_MAX vezes, fica para a retomada ao reabrir."""
+        job.sem_acompanhamento = True
+        if job.reconferencias >= RECONFERIR_MAX or not job.video_id:
+            job.status = (f"Sem acompanhamento: {motivo}. O vídeo já foi pedido "
+                          "e segue na HeyGen; não gere de novo. "
+                          + ("O app volta a conferir ao reabrir, ou abra pelo "
+                             "botão HeyGen" if job.video_id else
+                             "Confira no site da HeyGen"))
+            return
+        quando = time.strftime("%H:%M", time.localtime(time.time()
+                                                        + RECONFERIR_APOS_S))
+        job.status = (f"Sem acompanhamento: {motivo}. O vídeo segue sendo feito "
+                      f"na HeyGen; não gere de novo. O app confere de novo às "
+                      f"{quando}")
+        # Roda na thread do worker (worker e _run_lote): o timer de 15 min é
+        # criado na thread da interface, pelo after(0), como o resto do app
+        # faz com o que sai de thread
+        self.after(0, lambda: self.after(int(RECONFERIR_APOS_S * 1000),
+                                         lambda: self._reconferir(job)))
+
+    def _reconferir(self, job: Job):
+        """Põe de volta na fila um job parado por prazo, só para consultar e
+        baixar (nada é enviado). Não mexe se, no meio tempo, ele foi retomado
+        por outro caminho, cancelado, interrompido no logout ou o registro
+        mudou de estado."""
+        reg = ler_renders().get(job.uid, {})
+        if (job not in self.jobs or not self.api or not job.sem_acompanhamento
+                or job.done or job.cancelled or job.interrompido
+                or reg.get("estado") not in ("enviado", "baixar")):
+            return
+        job.reconferencias += 1
+        job.sem_acompanhamento = False
+        job.retomado = True                  # só consulta e baixa
+        job.prazo_s = PRAZO_RECONFERIR_S
+        job.status = (f"Conferindo de novo na HeyGen ({job.reconferencias}ª "
+                      f"de {RECONFERIR_MAX})...")
+        self.q.put(job)
+
+    def _talvez_soltar_trava(self):
+        """Solta a trava da retomada pedida no logout, mas só com a fila parada:
+        se algum job ainda baixa ou consulta, outra janela não pode pegar o
+        mesmo vídeo (mesmo nome, mesmo .part)."""
+        with self._trava_fila:
+            if not self._soltar_pendente or self._rodando is not None \
+                    or self._baixando:
+                return
+            self._soltar_pendente = False
+        soltar_trava_retomada()
+
+    def _fim_do_item(self):
+        with self._trava_fila:
+            self._rodando = None
+        self._talvez_soltar_trava()
+
     def _worker(self):
         while True:
             item = self.q.get()
+            with self._trava_fila:
+                self._rodando = item
             if isinstance(item, list):
                 # lote: vários jobs entram juntos e renderizam em paralelo
                 try:
@@ -12331,16 +13129,20 @@ class App(ctk.CTk):
                             self.q.put(j)
                 except Exception as e:
                     for j in item:
-                        if not (j.done or j.failed):
+                        if not (j.done or j.failed or j.cancelled):
+                            if not getattr(e, "_cru_registrado", False):
+                                self._erro_cru(j, "lote", exc=e)
                             j.failed = True
                             j.status = f"Falhou: {erro_amigavel(str(e))}"
                 finally:
                     threading.Thread(target=self._refresh_credits,
                                      daemon=True).start()
+                    self._fim_do_item()
                     self.q.task_done()
                 continue
             job = item
             if job.cancelled:
+                self._fim_do_item()
                 self.q.task_done()
                 continue
             try:
@@ -12350,14 +13152,38 @@ class App(ctk.CTk):
                     if job.custo_real else "")
                 job.done = True
             except JobCancelado:
-                job.failed = True
-                if not job.status.startswith("Cancelado"):
+                # job.cancelled já diz tudo; a tela mostra cancelado em vermelho.
+                # Se o Cancelar confirmado já virou interrupção (o delete na
+                # HeyGen falhou), o texto dele fica.
+                if not job.parado and not job.status.startswith("Cancelado"):
                     job.status = "Cancelado"
+            except DownloadFalhou as e:
+                # não é "Falhou": o render deu certo e foi cobrado
+                job.download_pendente = True
+                job.status = self._aviso_download_pendente(job, str(e))
+            except PrazoEsgotado as e:
+                # não é "Falhou": o vídeo segue rendendo na HeyGen
+                self._agendar_reconferencia(job, str(e))
+            except SemAcompanhamento as e:
+                # não é "Falhou": o vídeo foi pedido e segue na HeyGen. Se quem
+                # parou foi o Cancelar com delete falho, o texto dele já está lá
+                if not job.sem_acompanhamento:
+                    job.sem_acompanhamento = True
+                    job.status = (f"Sem acompanhamento: {e}. O vídeo {job.video_id} "
+                                  "já foi pedido e segue na HeyGen; não gere de "
+                                  "novo. O app volta a acompanhar no próximo login "
+                                  "ou ao reabrir, ou abra pelo botão HeyGen")
             except Exception as e:
+                # rede de segurança: falha que nenhum ponto acima gravou
+                # (upload, preparo do áudio, criação do avatar...) vai crua
+                # para erros_crus.log
+                if not getattr(e, "_cru_registrado", False):
+                    self._erro_cru(job, "falha", exc=e)
                 job.failed = True
                 job.status = f"Falhou: {erro_amigavel(str(e))}"
             finally:
                 threading.Thread(target=self._refresh_credits, daemon=True).start()
+                self._fim_do_item()
                 self.q.task_done()
 
     # -- aba Ajuda -----------------------------------------------------------
@@ -12411,10 +13237,11 @@ class App(ctk.CTk):
                "débito no saldo a cada render e, depois do primeiro, estima os "
                "seguintes pela taxa medida. O Avatar 6 sai sempre em "
                "1080p, um vídeo por vez, e pode recusar looks antigos. Ele "
-               "também funciona com foto nova: como a HeyGen só roda o Avatar 6 "
-               "em avatar da conta, o app cria um avatar com a foto (uma vez por "
-               "foto; nas próximas reaproveita) e renderiza nele. Esse avatar "
-               "fica na sua conta e aparece em “Avatar da conta”. "
+               "também funciona com foto nova, animada direto, sem criar "
+               "avatar. Se a HeyGen recusar esse caminho, o app cria um avatar "
+               "com a foto (uma vez por foto; nas próximas reaproveita) e "
+               "renderiza nele; esse avatar fica na sua conta e aparece em "
+               "“Avatar da conta”. "
                "Com um avatar da conta escolhido, “Gerar looks "
                "novos” cria roupas e cenários novos a 1 crédito por look. Com a "
                "legenda embutida, o app salva o vídeo com e sem legenda quando a "
@@ -12574,7 +13401,7 @@ class App(ctk.CTk):
         linha_custo(tc, "zap", "Voz no Turbo grátis", "0",
                     "HeyGen Voice Turbo Free, até 30/11/2026", GREEN)
         linha_custo(tc, "user", "Avatar da foto (Avatar 6)", "medido",
-                    "Criado uma vez por foto nova", AMBER)
+                    "Só se a HeyGen recusar o Avatar 6 direto da foto", AMBER)
         linha_custo(tc, "globe", "Traduzir vídeo", "6 · 10 · 4 cr/min",
                     "Rápido · Preciso · Só o áudio, por idioma", AMBER)
         linha_custo(tc, "scissors", "Limpar fala", "US$ 0,30/min",
@@ -12643,9 +13470,12 @@ class App(ctk.CTk):
         audio_path, dur = process_audio(job.audio, str(wav), o["cut"], o["thr"],
                                         o["min"], o["pad"], o["speed"])
         avatar_id = job.avatar_pronto
-        if not avatar_id and o.get("motor") in AVATAR_6:
-            # Avatar 6 com foto nova: a foto vira um avatar da conta primeiro.
-            # Vem antes do áudio para a recusa da foto aparecer logo.
+        if (not avatar_id and o.get("motor") in AVATAR_6
+                and not self._a6_foto_direto):
+            # Fallback: nesta sessão a HeyGen já recusou o Avatar 6 direto da
+            # foto, então a foto vira um avatar da conta primeiro (vem antes
+            # do áudio para a recusa da foto aparecer logo). No caminho normal
+            # o Avatar 6 vai direto pela imagem, como o Avatar IV.
             avatar_id = self._avatar_da_foto(job, foto_cache)
         job.status = "Enviando o áudio..."
         audio_asset = api.upload(audio_para_upload(audio_path, self.tmpdir))
@@ -12655,20 +13485,56 @@ class App(ctk.CTk):
                 job.status = "Enviando a foto..."
                 foto_cache[job.photo] = api.upload(job.photo)
             image_asset = foto_cache[job.photo]
+        payload = self._payload_do_job(job, avatar_id=avatar_id,
+                                       image_asset=image_asset,
+                                       audio_asset=audio_asset)
+        return payload, dur
+
+    def _erro_cru(self, job: Job, etapa: str, exc: BaseException | None = None,
+                  bruto=None, payload: dict | None = None) -> None:
+        """Grava em erros_crus.log o erro original de um render que falhou,
+        com o job, a etapa e o pedido que saiu. Marca a exceção para o worker
+        não gravar a mesma falha duas vezes."""
+        ev = {"etapa": etapa, "job": job.uid, "n": job.n,
+              "foto": Path(job.photo).name, "audio": Path(job.audio).name,
+              "motor": job.opts.get("motor", ENGINE),
+              "video_id": job.video_id or None}
+        if payload:
+            ev["pedido_campos"] = sorted(payload)
+            ev["pedido"] = {k: payload[k] for k in (
+                "type", "engine", "aspect_ratio", "resolution", "fit",
+                "expressiveness", "motion_expressiveness", "motion_prompt",
+                "caption", "image", "avatar_id", "audio_asset_id")
+                if k in payload}
+        if exc is not None:
+            ev.update(erro_cru_da_excecao(exc))
+            ev["tela"] = erro_amigavel(str(exc))[:200]   # o que a tela mostrou
+            try:
+                exc._cru_registrado = True
+            except Exception:
+                pass
+        if bruto is not None:
+            ev["resposta"] = bruto
+        registrar_erro_cru(ev)
+
+    def _payload_do_job(self, job: Job, *, avatar_id: str = "",
+                        image_asset: str = "", audio_asset: str = "") -> dict:
+        o = job.opts
         titulo = f"{Path(job.photo).stem} · {job.label}"[:80]
-        payload = montar_video_payload(
+        return montar_video_payload(
             aspect=o["aspect"], resolution=o["resolution"], title=titulo,
             avatar_id=avatar_id, image_asset_id=image_asset,
             audio_asset_id=audio_asset, expressiveness=o["expressiveness"],
             motion=o["motion"], fit=o.get("fit", ""),
             legenda=o.get("legenda", ""), motor=o.get("motor", ENGINE))
-        return payload, dur
 
     def _avatar_da_foto(self, job: Job, foto_cache: dict) -> str:
         """Devolve o id do avatar (look) desta foto, criando se preciso.
 
-        A HeyGen só roda o Avatar 6 em avatar da conta, então a foto nova vira
-        um photo avatar. Cada foto é criada UMA vez: o id fica guardado em
+        Só FALLBACK: o Avatar 6 com foto nova vai direto pela imagem
+        (create_video_from_image). Este caminho, que vira a foto num photo
+        avatar, só roda se a HeyGen recusar o direto. Cada foto é criada UMA
+        vez: o id fica guardado em
         cfg["avatares_foto"] pela impressão digital do arquivo, e os próximos
         vídeos com a mesma foto reaproveitam. O registro é salvo assim que a
         HeyGen devolve o id — se o app fechar no meio do treino, a próxima
@@ -12722,13 +13588,17 @@ class App(ctk.CTk):
                 guardados.pop(chave, None)
                 save_cfg(self.cfg)
                 motivo = st["error"] or "sem detalhe"
+                self._erro_cru(job, "avatar_da_foto", bruto=st.get("bruto"))
                 if "moderation" in motivo.lower():
-                    raise RuntimeError(
+                    falha = RuntimeError(
                         "a HeyGen recusou esta foto para virar avatar (filtro "
                         "automático de imagem). Tente outra foto da mesma pessoa "
                         f"ou use o Avatar IV. Detalhe: {motivo[:160]}")
-                raise RuntimeError("a HeyGen não conseguiu criar o avatar desta "
-                                   f"foto: {motivo[:200]}")
+                else:
+                    falha = RuntimeError("a HeyGen não conseguiu criar o avatar "
+                                         f"desta foto: {motivo[:200]}")
+                falha._cru_registrado = True
+                raise falha
             if job.cancelled:
                 raise JobCancelado()
             if time.time() > deadline:
@@ -12787,12 +13657,20 @@ class App(ctk.CTk):
         except Exception as e:
             raise _LoteRecusado(str(e))
 
+        # logout (ou cancelamento) durante o preparo: esses não saem
+        restantes = [(p, m) for p, m in zip(payloads, metas) if not m[0].cancelled]
+        if not restantes:
+            return
+        payloads = [p for p, _m in restantes]
+        metas = [m for _p, m in restantes]
         for j, _d in metas:
             j.status = f"Enviando o lote ({len(metas)} vídeos)..."
         saldo_antes = self._saldo_agora()
         try:
             batch_id = api.criar_lote(payloads)
         except Exception as e:
+            for (j, _d), p in zip(metas, payloads):
+                self._erro_cru(j, "envio_lote", exc=e, payload=p)
             raise _LoteRecusado(str(e))
         for j, _d in metas:
             j.enviado = True
@@ -12802,7 +13680,7 @@ class App(ctk.CTk):
         pendentes = {i: (j, d) for i, (j, d) in enumerate(metas)}
         ids: dict = {}
         falhas_seguidas = 0
-        deadline = time.time() + 5400
+        deadline = time.time() + PRAZO_RENDER_S
         while pendentes and time.time() < deadline:
             time.sleep(6)
             try:
@@ -12816,20 +13694,41 @@ class App(ctk.CTk):
 
             for i in list(pendentes):
                 j, dur = pendentes[i]
-                if j.cancelled:
+                if j.excluir_na_heygen:
+                    pendentes.pop(i)          # o usuário cancelou e apagou
+                    continue
+                if j.interrompido or j.cancelled:
+                    # Todo job aqui já foi enviado (pago): logout, ou cancelamento
+                    # que chegou durante o envio do lote, interrompe em vez de
+                    # cancelar. O próximo login retoma pelo video_id (se o lote
+                    # já o informou)
+                    j.sem_acompanhamento = True
+                    j.status = ("Sem acompanhamento: o acompanhamento parou no "
+                                "logout. O vídeo já foi pedido; não gere de novo"
+                                + ("; o app retoma no próximo login" if j.video_id
+                                   else "; confira no site da HeyGen"))
                     pendentes.pop(i)
                     continue
                 info = None
                 if itens and i < len(itens):
                     it = itens[i]
                     if it["video_id"]:
+                        novo_id = ids.get(i) != it["video_id"]
                         ids[i] = it["video_id"]
                         j.video_id = it["video_id"]
                         if not j.page_url:
                             j.page_url = (f"https://app.heygen.com/videos/"
                                           f"{it['video_id']}")
+                        if novo_id:
+                            # o lote só revela o video_id no status: grava
+                            # assim que ele aparece
+                            j.dur = dur
+                            gravar_render(j.uid, estado="enviado",
+                                          video_id=j.video_id, page=j.page_url,
+                                          dur=dur, lote=batch_id,
+                                          **self._resumo_job(j))
                     info = {"status": it["status"], "error": it["error"],
-                            "url": "", "progress": 0}
+                            "url": "", "progress": 0, "bruto": it.get("bruto")}
                 elif ids.get(i):
                     # o batch parou de responder: consulta o vídeo direto
                     try:
@@ -12841,9 +13740,12 @@ class App(ctk.CTk):
 
                 estado = info["status"]
                 if estado in ("failed", "error", "cancelled"):
+                    self._erro_cru(j, "render_lote", bruto=info.get("bruto"))
                     j.failed = True
                     j.status = ("Falhou: "
                                 + erro_amigavel(info["error"] or "render recusado"))
+                    gravar_render(j.uid, estado="falhou",
+                                  erro=str(info["error"] or "render recusado")[:300])
                     pendentes.pop(i)
                 elif estado in ("completed", "success", "done", "ready"):
                     url, srt = info.get("url", ""), info.get("srt", "")
@@ -12859,6 +13761,7 @@ class App(ctk.CTk):
                     self._registrar_uso(j, dur, credits_for(
                         dur, bool(j.opts["motion"]), j.opts.get("look_video", False),
                         j.opts.get("motor", ENGINE)))
+                    gravar_render(j.uid, estado="baixar")
                     self._baixar_video_lote(j, url, srt)
                 else:
                     decorrido = time.time() - j.started
@@ -12866,43 +13769,80 @@ class App(ctk.CTk):
                     j.status = (f"Renderizando em lote ({estado}) · "
                                 f"{fmt_time(decorrido)} decorridos")
         for i, (j, _d) in pendentes.items():
-            if not (j.done or j.failed):
-                j.failed = True
-                j.status = "Falhou: tempo esgotado à espera do lote"
+            if not (j.done or j.failed or j.parado):
+                # prazo do lote estourado: não é "Falhou". Com o video_id, o
+                # job segue sozinho pelo caminho um a um (só consulta e baixa)
+                self._agendar_reconferencia(
+                    j, f"o lote não terminou em {PRAZO_RENDER_S // 60} min")
         real = self._custo_medido(saldo_antes)
         if real:
             self.after(0, lambda r=real: self._say(
                 f"Lote concluído: {int(round(r))} créditos debitados na conta "
                 "(medido no saldo)."))
 
-    def _destino_video(self, job: Job) -> Path:
+    def _nome_base(self, job: Job) -> Path:
+        """<áudio>_<formato>_<uid8>.mp4 na pasta de saída: o nome que este job
+        sempre usa, sem sufixo."""
         destino = pasta_valida(self.outdir)
         safe = re.sub(r"[^\w\-.]+", "_",
                       f"{Path(job.audio).stem}_{job.opts['aspect'].replace(':', 'x')}")
-        return Path(destino) / f"{safe or 'video'}_{job.n}.mp4"
+        return Path(destino) / f"{safe or 'video'}_{job.uid[:8]}.mp4"
+
+    def _destino_video(self, job: Job) -> Path:
+        """Nome do MP4 fixo pelo uid do job, não pelo número da fila: job.n
+        recomeça em 1 a cada abertura e o vídeo de hoje gravava por cima do de
+        ontem feito com o mesmo áudio. O .part do download (dest + ".part")
+        herda o uid, então dois jobs nunca escrevem no mesmo arquivo parcial.
+
+        Um job retomado tem o mesmo uid e cai no MESMO nome. Sufixo (_2, _3)
+        só quando já existe ali um MP4 completo (mp4_completo), que não pode
+        ser apagado. Arquivo quebrado no lugar é trocado pelo download novo
+        (que é atômico); o .part que sobrou é reescrito do zero."""
+        base = self._nome_base(job)
+        dest, i = base, 2
+        while dest.exists() and mp4_completo(dest):
+            dest = base.with_name(f"{base.stem}_{i}{base.suffix}")
+            i += 1
+        return dest
 
     def _baixar_video_lote(self, job, url: str, srt: str = ""):
-        """Baixa em thread própria: um download não segura o resto do lote."""
+        """Baixa em thread própria: um download não segura o resto do lote.
+        Conta em self._baixando: o logout só solta a trava da retomada depois
+        que esses downloads terminam."""
+        with self._trava_fila:
+            self._baixando += 1
+
         def work():
             try:
-                job.status = "Baixando o MP4..."
-                dest = self._destino_video(job)
-                download(url, str(dest))
-                job.out_path = str(dest)
-                self._baixar_srt(srt, dest)
-                if job.opts.get("legenda") == "embutida" and job.video_id:
-                    try:
-                        leg = self.api.video_status(job.video_id).get("legendado", "")
-                    except Exception:
-                        leg = ""
-                    self._baixar_legendado(job, dest, url, leg)
-                job.progress = 1.0
-                job.status = f"Pronto → {dest.name}"
-                job.done = True
-            except Exception as e:
-                job.failed = True
-                job.status = f"Renderizou, mas o download falhou: {e}"
+                self._baixar_lote_agora(job, url, srt)
+            finally:
+                with self._trava_fila:
+                    self._baixando -= 1
+                self._talvez_soltar_trava()
         threading.Thread(target=work, daemon=True).start()
+
+    def _baixar_lote_agora(self, job, url: str, srt: str = ""):
+        """O download de um vídeo do lote (roda na thread de _baixar_video_lote)."""
+        try:
+            leg = ""
+            if job.opts.get("legenda") == "embutida" and job.video_id:
+                try:
+                    leg = self.api.video_status(job.video_id).get("legendado", "")
+                except Exception:
+                    leg = ""
+            self._baixar_job(job, url, srt, leg)
+            job.progress = 1.0
+            job.status = f"Pronto → {Path(job.out_path).name}"
+            job.done = True
+        except DownloadFalhou as e:
+            job.download_pendente = True
+            job.status = self._aviso_download_pendente(job, str(e))
+        except Exception as e:
+            # erro fora do download (ex.: pasta de saída sumiu): o vídeo
+            # segue pago e em "baixar", então também não é "Falhou"
+            gravar_render(job.uid, estado="baixar", erro=erro_curto(e, 300))
+            job.download_pendente = True
+            job.status = self._aviso_download_pendente(job, erro_curto(e, 120))
 
     def _run_job(self, job: Job):
         api = self.api
@@ -12910,24 +13850,73 @@ class App(ctk.CTk):
             raise RuntimeError("sem conexão com a conta")
 
         def checa():
+            # Job enviado (pago) não é cancelado, é interrompido: o vídeo segue
+            # na HeyGen e o registro "enviado" é retomado depois. Isso cobre a
+            # corrida em que o logout (ou o Cancelar de antes do envio) marcou
+            # cancelled enquanto enviar_video ainda estava no ar. Só o Cancelar
+            # confirmado pelo usuário num vídeo pago (que apaga o vídeo na
+            # HeyGen) encerra como cancelado depois do envio.
+            if job.enviado and not job.excluir_na_heygen and (
+                    job.interrompido or job.cancelled):
+                raise SemAcompanhamento("o acompanhamento parou no logout"
+                                        if job.interrompido else
+                                        "o cancelamento chegou depois do envio")
             if job.cancelled:
                 raise JobCancelado()
 
         checa()
-        payload, dur = self._preparar_job(job, {})
-        checa()
-        motor_job = job.opts.get("motor", ENGINE)
-        job.status = (f"Usando o avatar da sua conta no "
-                      f"{ENGINE_LABEL.get(motor_job, 'Avatar IV')}..."
-                      if job.avatar_pronto else
-                      f"Pedindo o vídeo no {ENGINE_LABEL.get(motor_job, motor_job)}..."
-                      if motor_job in AVATAR_6
-                      else "Enviando a foto para o Avatar IV...")
-        saldo_antes = self._saldo_agora()
-        video_id = api.enviar_video(payload)
-        job.enviado = True
-        job.video_id = video_id
-        job.page_url = f"https://app.heygen.com/videos/{video_id}"
+        if job.retomado:
+            # pedido de uma sessão anterior: nada é preparado nem enviado de
+            # novo. O saldo de antes se perdeu, então não há custo medido.
+            video_id, dur, saldo_antes = job.video_id, job.dur, 0.0
+            job.status = "Retomando: conferindo o vídeo na HeyGen..."
+        else:
+            payload, dur = self._preparar_job(job, {})
+            checa()
+            motor_job = job.opts.get("motor", ENGINE)
+            job.status = (f"Usando o avatar da sua conta no "
+                          f"{ENGINE_LABEL.get(motor_job, 'Avatar IV')}..."
+                          if job.avatar_pronto else
+                          f"Pedindo o vídeo no {ENGINE_LABEL.get(motor_job, motor_job)}..."
+                          if motor_job in AVATAR_6
+                          else "Enviando a foto para o Avatar IV...")
+            saldo_antes = self._saldo_agora()
+            try:
+                video_id = api.enviar_video(payload)
+            except Exception as e:
+                self._erro_cru(job, "envio", exc=e, payload=payload)
+                if not (payload.get("type") == "image" and motor_job in AVATAR_6
+                        and recusa_do_avatar6_na_imagem(e)):
+                    raise
+                # A HeyGen recusou o Avatar 6 direto da foto (recusa de formato:
+                # nada foi criado nem cobrado). Fallback: o caminho antigo,
+                # criando o avatar desta foto e renderizando nele. A foto já
+                # subida e o áudio são reaproveitados. As próximas fotos desta
+                # sessão já vão direto pelo fallback.
+                self._a6_foto_direto = False
+                job.status = ("A HeyGen não aceitou o Avatar 6 direto da foto; "
+                              "criando o avatar desta foto na sua conta...")
+                avatar_id = self._avatar_da_foto(
+                    job, {job.photo: payload["image"]["asset_id"]})
+                checa()
+                payload = self._payload_do_job(
+                    job, avatar_id=avatar_id,
+                    audio_asset=payload["audio_asset_id"])
+                saldo_antes = self._saldo_agora()   # sem o débito da criação
+                try:
+                    video_id = api.enviar_video(payload)
+                except Exception as e2:
+                    self._erro_cru(job, "envio_pelo_avatar_da_foto", exc=e2,
+                                   payload=payload)
+                    raise
+            job.enviado = True
+            job.video_id = video_id
+            job.dur = dur
+            job.page_url = f"https://app.heygen.com/videos/{video_id}"
+            # gravado logo depois do aceite: a partir daqui o vídeo é cobrado,
+            # então tem que sobreviver ao app fechar
+            gravar_render(job.uid, estado="enviado", video_id=video_id,
+                          page=job.page_url, dur=dur, **self._resumo_job(job))
 
         checa()
         job.status = "Renderizando no HeyGen..."
@@ -12935,30 +13924,80 @@ class App(ctk.CTk):
         # a API não devolve porcentagem nesta rota; quando ela vier, usamos a
         # real. Sem ela, estimamos pelo tempo típico de render.
         job.eta = 45 + dur * 5.0
-        url, srt, leg, deadline = "", "", "", time.time() + 5400
+        prazo = job.prazo_s or PRAZO_RENDER_S
+        url, srt, leg, deadline = "", "", "", time.time() + prazo
+        sem_resposta, progresso_antes = 0, job.progress
         while time.time() < deadline:
             checa()
-            info = api.video_status(video_id)
+            try:
+                # já repete erro passageiro (3 vezes), sem passar do prazo
+                info = api.video_status(video_id, prazo=deadline)
+            except Exception as e:
+                # o vídeo já foi pedido e cobrado: queda de rede, 429 ou 5xx no
+                # status não podem virar "Falhou" (o usuário geraria de novo e
+                # pagaria duas vezes). Só erro definitivo encerra.
+                if tipo_de_erro(e) == "definitivo":
+                    # login recusado não diz nada do vídeo: o registro segue
+                    # "enviado" e é retomado depois de entrar de novo
+                    if not isinstance(e, AuthError):
+                        gravar_render(job.uid, estado="falhou",
+                                      erro=erro_curto(e, 300))
+                    self._erro_cru(job, "status", exc=e)
+                    raise
+                if not sem_resposta:
+                    progresso_antes = job.progress
+                sem_resposta += 1
+                if sem_resposta >= SEM_RESPOSTA_MAX:
+                    raise SemAcompanhamento(
+                        f"a HeyGen não respondeu a {sem_resposta} consultas "
+                        f"seguidas ({erro_curto(e, 50)})") from None
+                espera = min(60, 5 * sem_resposta, max(0.0, deadline - time.time()))
+                job.progress = None
+                job.status = (f"Sem resposta da HeyGen ({erro_curto(e, 50)}). O "
+                              "vídeo segue sendo feito lá; nova consulta em "
+                              f"{int(espera)} s · {sem_resposta}/{SEM_RESPOSTA_MAX}")
+                time.sleep(espera)
+                continue
+            if sem_resposta:
+                # a consulta voltou: a barra volta ao que era antes da queda
+                job.progress, sem_resposta = progresso_antes, 0
             if info["status"] == "completed" and info["url"]:
                 url, srt = info["url"], info.get("srt", "")
                 leg = info.get("legendado", "")
                 job.progress = 1.0
                 # registra aqui: a partir deste ponto o crédito já foi cobrado,
-                # mesmo que o download local falhe depois
-                job.custo_real = self._custo_medido(saldo_antes)
-                motor = job.opts.get("motor", ENGINE)
-                com_motion = bool(job.opts["motion"])
-                look_video = job.opts.get("look_video", False)
-                medidas = self.cfg.setdefault("taxas_medidas", {})
-                previsto = credits_for(dur, com_motion, look_video, motor, medidas)
-                if motor in AVATAR_6:
-                    # sem preço publicado: este render vira a régua dos próximos
-                    aprender_taxa(medidas, motor, look_video, com_motion,
-                                  job.custo_real, dur)
-                self._registrar_uso(job, dur, previsto, real=job.custo_real)
+                # mesmo que o download local falhe depois. Job retomado depois
+                # de "baixar" já foi anotado: não conta duas vezes.
+                if not job.uso_registrado:
+                    # sem o saldo de antes (job retomado, ou a leitura do saldo
+                    # falhou no envio) não existe medida: custo 0 e nada de
+                    # aprender taxa com um número que não foi medido
+                    medido = saldo_antes > 0
+                    job.custo_real = (self._custo_medido(saldo_antes)
+                                      if medido else 0.0)
+                    motor = job.opts.get("motor", ENGINE)
+                    com_motion = bool(job.opts["motion"])
+                    look_video = job.opts.get("look_video", False)
+                    medidas = self.cfg.setdefault("taxas_medidas", {})
+                    previsto = credits_for(dur, com_motion, look_video, motor,
+                                           medidas)
+                    if motor in AVATAR_6 and medido:
+                        # sem preço publicado: este render vira a régua dos
+                        # próximos
+                        aprender_taxa(medidas, motor, look_video, com_motion,
+                                      job.custo_real, dur)
+                    self._registrar_uso(job, dur, previsto, real=job.custo_real)
+                gravar_render(job.uid, estado="baixar")
                 break
             if info["status"] in ("failed", "error"):
-                raise RuntimeError(info["error"] or "render falhou")
+                gravar_render(job.uid, estado="falhou",
+                              erro=str(info["error"] or "render falhou")[:300])
+                # a resposta inteira do status (failure_code, failure_message
+                # e o resto), não só a mensagem que vai para a tela
+                self._erro_cru(job, "render", bruto=info.get("bruto"))
+                falha = RuntimeError(info["error"] or "render falhou")
+                falha._cru_registrado = True
+                raise falha
             decorrido = time.time() - job.started
             if info.get("page") and not job.page_url:
                 job.page_url = str(info["page"])
@@ -12974,14 +14013,144 @@ class App(ctk.CTk):
                               f"{fmt_time(decorrido)} decorridos{extra}")
             time.sleep(5)
         if not url:
-            raise RuntimeError("tempo esgotado à espera do render")
+            # não falhou, só não terminou: o vídeo segue pago e rendendo na
+            # HeyGen; o registro fica "enviado" e o worker agenda outra
+            # conferência
+            raise PrazoEsgotado(f"a HeyGen ainda não terminou depois de "
+                                f"{int(prazo // 60)} min")
 
-        job.status = "Baixando o MP4..."
-        dest = self._destino_video(job)
-        download(url, str(dest))
+        self._baixar_job(job, url, srt, leg)
+
+    def _baixar_job(self, job: Job, url: str, srt: str = "", leg: str = ""):
+        """Baixa o MP4 (e o SRT e o legendado) de um vídeo já pronto e pago.
+
+        Até DOWNLOAD_TENTATIVAS vezes; entre uma e outra pede um link novo à
+        HeyGen, porque o link assinado vence (docs video-details.md). Se nada
+        der certo levanta DownloadFalhou: o registro fica em "baixar" e o app
+        baixa de novo ao reabrir, sem render novo.
+
+        Se o nome deste job (que leva o uid) já tem um MP4 completo, o vídeo
+        já chegou numa tentativa anterior (ex.: o app caiu entre o download e
+        o registro "pronto"): marca pronto sem baixar de novo."""
+        try:
+            base = self._nome_base(job)
+            if base.exists() and mp4_completo(base):
+                job.out_path = str(base)
+                if not base.with_suffix(".srt").exists():
+                    self._baixar_srt(srt, base)
+                legendado = base.with_name(base.stem + "_legendado" + base.suffix)
+                if not legendado.exists():
+                    self._baixar_legendado(job, base, url, leg)
+                gravar_render(job.uid, estado="pronto", saida=str(base), erro="")
+                return
+            dest = self._destino_video(job)
+        except Exception as e:            # pasta de saída sumiu ou sem permissão
+            gravar_render(job.uid, estado="baixar", erro=erro_curto(e, 300))
+            raise DownloadFalhou(erro_curto(e, 120)) from None
+        ultimo: Exception | None = None
+        for tentativa in range(1, DOWNLOAD_TENTATIVAS + 1):
+            job.status = "Baixando o MP4..." + (
+                f" (tentativa {tentativa} de {DOWNLOAD_TENTATIVAS})"
+                if tentativa > 1 else "")
+            try:
+                download(url, str(dest))
+                ultimo = None
+                break
+            except Exception as e:
+                ultimo = e
+                if tentativa == DOWNLOAD_TENTATIVAS:
+                    break
+                time.sleep(5 * tentativa)
+                try:
+                    if self.api and job.video_id:
+                        novo = self.api.video_status(job.video_id)
+                        url = novo.get("url") or url
+                        srt = novo.get("srt") or srt
+                        leg = novo.get("legendado") or leg
+                except Exception:
+                    pass                  # fica com o link que já tinha
+        if ultimo is not None:
+            gravar_render(job.uid, estado="baixar", erro=erro_curto(ultimo, 300))
+            raise DownloadFalhou(erro_curto(ultimo, 120)) from None
         job.out_path = str(dest)
         self._baixar_srt(srt, dest)
         self._baixar_legendado(job, dest, url, leg)
+        gravar_render(job.uid, estado="pronto", saida=str(dest), erro="")
+
+    @staticmethod
+    def _aviso_download_pendente(job: Job, motivo: str) -> str:
+        return (f"Renderizou (já cobrado), mas o download não chegou: {motivo}. "
+                "Não gere de novo: o app baixa outra vez ao reabrir, sem custo, "
+                "ou abra pelo botão HeyGen")
+
+    def _resumo_job(self, job: Job) -> dict:
+        """O que vai para renders.json: o bastante para retomar sem a tela."""
+        return {"n": job.n, "audio": job.audio, "foto": job.photo,
+                "label": job.label, "opts": job.opts,
+                "avatar": job.avatar_pronto, "chave": job.chave}
+
+    def _retomar_pendentes(self):
+        """Volta a acompanhar os vídeos já pedidos (e cobrados) que não chegaram
+        ao disco: app fechado no meio, rede fora, sem acompanhamento. Nada é
+        preparado nem enviado de novo: só consulta o status e baixa. Roda uma
+        vez por sessão, depois do login."""
+        if self._retomada_feita or not self.api:
+            return
+        self._retomada_feita = True
+        with self._trava_fila:
+            # login de novo antes da fila parar: a trava fica com esta janela
+            self._soltar_pendente = False
+        if not pegar_trava_retomada():
+            # outra janela do app já cuida dos vídeos pedidos: esta não mexe
+            self._say("Outra janela do app já está acompanhando os vídeos "
+                      "pedidos; esta não retoma nada.")
+            return
+        agora = time.time()
+        # Job desta sessão que parou (logout, sem resposta, download pendente)
+        # é retomado como os outros. Job ainda rodando fica de fora: dois
+        # acompanhando o mesmo vídeo baixariam no mesmo .part.
+        ativos = {j.uid for j in self.jobs
+                  if not (j.done or j.failed or j.parado)}
+        novos = []
+        regs = sorted(ler_renders().items(), key=lambda kv: kv[1].get("ts", 0))
+        for uid, r in regs:
+            estado = r.get("estado")
+            if (uid in ativos or estado not in ("enviado", "baixar")
+                    or not r.get("video_id")
+                    or agora - float(r.get("ts", 0)) > RETOMAR_MAX_S):
+                continue
+            opts = dict(r.get("opts") or {})
+            opts.setdefault("aspect", "16:9")
+            opts.setdefault("resolution", "1080p")
+            opts.setdefault("motion", "")
+            self.job_n += 1
+            novos.append(Job(
+                n=self.job_n, photo=r.get("foto", ""), audio=r.get("audio", ""),
+                opts=opts, avatar_pronto=r.get("avatar", ""),
+                label=r.get("label", ""), uid=uid, chave=r.get("chave", ""),
+                video_id=r["video_id"],
+                page_url=r.get("page", ""), enviado=True, retomado=True,
+                dur=float(r.get("dur", 0) or 0),
+                uso_registrado=(estado == "baixar"),
+                status="Retomando um vídeo já pedido (sem custo novo)..."))
+        # o card parado desta sessão dá lugar ao retomado: sem isso ele ficava
+        # âmbar e contado como parado até fechar o app
+        retomados = {j.uid for j in novos}
+        for velho in [j for j in self.jobs if j.uid in retomados and j.parado]:
+            self.jobs.remove(velho)
+            if velho.row:
+                try:
+                    velho.row[0].destroy()
+                except Exception:
+                    pass
+        for j in novos:
+            self.jobs.append(j)
+            self._add_job_row(j)
+            self.q.put(j)
+        if novos:
+            self.q_empty.pack_forget()
+            self._say(f"{len(novos)} vídeo(s) já pedidos voltaram para a fila: "
+                      "só acompanhar e baixar, sem custo novo.")
 
     def _baixar_legendado(self, job, dest: Path, url: str, leg: str):
         """Com a legenda embutida, a HeyGen pode devolver à parte uma versão com
