@@ -1,0 +1,3 @@
+Fontes livres (SIL Open Font License 1.1 / Apache 2.0) usadas para refazer legendas gravadas:
+Nunito, Poppins, Montserrat, Inter, Open Sans (OFL 1.1) e Roboto (Apache 2.0).
+Licenças: https://openfontlicense.org e https://www.apache.org/licenses/LICENSE-2.0

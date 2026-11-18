@@ -256,6 +256,8 @@ PipStep "faster-whisper"       @("faster-whisper","av<19")
 PipStep "demucs"               @("demucs")
 PipStep "audio-separator"      @("audio-separator","audioread")
 PipStep "f5-tts"               @("f5-tts")
+# troca de potes no video (potes.py): modelo de imagem DINOv2 e leitura das legendas (OCR)
+PipStep "troca de potes"       @("transformers","rapidocr-onnxruntime")
 
 if ($rocmOk) {
   # alguma biblioteca pode ter trocado o torch da AMD pelo comum do PyPI

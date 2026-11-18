@@ -1088,6 +1088,18 @@ def _parecido(a, b, lim=0.75):
     if len(a) < 3 or len(b) < 3: return a == b
     return difflib.SequenceMatcher(None, a, b).ratio() >= lim
 
+def _fim_cortado(path):
+    """Gen que termina com a palavra AINDA SOANDO no fim do arquivo: o F5 recebeu
+    duração justa e cortou a cauda ("soo-", "fast-"), ouvido como corte seco no
+    fim da frase mesmo com fade. Os últimos 30 ms ainda a menos de 28 dB do pico
+    = defeito; o generate tenta de novo com mais folga de duração."""
+    x, sr = sf.read(path, dtype="float32")
+    if x.ndim > 1: x = x.mean(1)
+    H = int(0.01*sr); n = len(x)//H
+    if n < 10: return False
+    e = 20*np.log10(np.sqrt((x[:n*H].reshape(n, H)**2).mean(1)) + 1e-9)
+    return float(e[-3:].max()) > float(e.max()) - 28
+
 def _inicio_fraco(path, lim_ms=380):
     """Gen que abre MURMURANDO: a 1ª palavra sai na altura do fundo e o ASR de
     conferência a "completa" pelo contexto — "Entonces," e "Pero" sumiram da
@@ -1406,9 +1418,9 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
         out = np.zeros(L, np.float32)
         if len(g):
             piece = _fitlen(stretch(g, span/len(g)), span)
-            f = max(1, int(0.005*sr))
+            f = max(1, int(0.008*sr)); fe = max(1, int(0.030*sr))
             piece[:f] *= np.linspace(0, 1, f, dtype=np.float32)
-            piece[-f:] *= np.linspace(1, 0, f, dtype=np.float32)
+            piece[-fe:] *= np.linspace(1, 0, fe, dtype=np.float32)
             out[head:head+span] = piece
         return out
 
@@ -1482,10 +1494,16 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
             out[q0:q0+n] = ptl[:n]*(1-win[:n]) + piece[:n]*win[:n]
             if want > n: out[q0+n:q0+want] = piece[n:want]
         prev_tail = (q1, piece[want:want+XF].copy())
-    # fim da fala: fade curto para o silêncio em vez de corte seco
-    f = max(1, int(0.008*sr))
+    # fim da fala: fade para o silêncio em vez de corte seco (8 ms ainda soava seco).
+    # Se o TTS terminou o arquivo com a palavra ainda soando (cauda cortada pelo
+    # próprio gerador), o fade vira um decaimento natural de 90 ms.
     e = min(head+span, L)
-    if e > f: out[e-f:e] *= np.linspace(1, 0, f, dtype=np.float32)
+    h20 = max(1, int(0.020*sr))
+    pk = float(np.abs(out[:e]).max()) + 1e-9 if e > 0 else 1.0
+    tail_db = 20*np.log10(np.sqrt((out[max(0, e-h20):e]**2).mean()) / pk + 1e-12) if e > h20 else -99
+    f = max(1, int((0.090 if tail_db > -30 else 0.030)*sr))
+    if e > f:
+        out[e-f:e] *= np.linspace(1, 0, f, dtype=np.float32)**1.5
     return out
 
 
@@ -1603,6 +1621,8 @@ def cmd_generate(a):
             miss = _missing(falado, " ".join(w for w, _, _ in gw))
             if gw and _inicio_fraco(tmp):
                 miss = miss + ["(início murmurado)"]
+            if gw and _fim_cortado(tmp):
+                miss = miss + ["(fim cortado)"]
             if best is None or len(miss) < len(best[1]):
                 shutil.copyfile(tmp, out); best = (t, miss)
                 json.dump(gw, open(out + ".words.json", "w"))
@@ -1880,6 +1900,15 @@ def cmd_splice(a):
                     gwords = [(w, max(0.0, a - cut/SR), max(0.0, b - cut/SR))
                               for w, a, b in gwords]
         g = hf_shelf(g)
+        # Gen que acaba com a última sílaba ainda sustentada (o F5 manteve o "n"
+        # de "soon" até o fim do arquivo mesmo com 50% de folga): decaimento
+        # natural de 120 ms na própria fala, em vez de corte.
+        if len(g) > int(0.4*SR):
+            H10t = int(0.01*SR); nt = len(g)//H10t
+            et = 20*np.log10(np.sqrt((g[:nt*H10t].reshape(nt, H10t)**2).mean(1)) + 1e-9)
+            if float(et[-3:].max()) > float(et.max()) - 28:
+                ft = int(0.12*SR)
+                g = g.copy(); g[-ft:] *= np.linspace(1, 0, ft, dtype=np.float32)**1.6
         om = mono[int(u["start"]*SR):int(u["end"]*SR)]
         spk = speech_db(om) or -20.0
         old_text = " ".join(SEGS_OLD.get(k, "") for k in range(u["a"], u["b"]+1))
@@ -1917,10 +1946,23 @@ def cmd_splice(a):
         H10q = int(0.01*SR)
         lvq = lambda p: 20*np.log10(np.sqrt((mono[p:p+H10q]**2).mean()) + 1e-12)
         limq = spk - 34
+        # O ponto novo tem de ficar no VÃO entre a última palavra original que
+        # fica e a primeira substituída: andar para trás comia a palavra
+        # anterior ("desired AND remained" -> "desired, remained"; "A GREAT
+        # option" -> "option") e andar para frente deixava o ataque da palavra
+        # velha tocar antes da nova ("gift gift", "erect- erections").
+        lo_q, hi_q = 0, len(mono)
+        if WORDS_ALL:
+            _ws = [w for w in WORDS_ALL if (min(w[2], u["end"]) - max(w[1], u["start"])) > 0.5*(w[2]-w[1])]
+            if _ws:
+                _j = WORDS_ALL.index(_ws[0])
+                hi_q = int((_ws[0][1] + 0.04)*SR)
+                if _j > 0: lo_q = int((WORDS_ALL[_j-1][2] - 0.03)*SR)
         if 0 <= i0 < len(mono) - H10q and lvq(i0) > limq:
             novo = None; best = (lvq(i0), i0)
             for d in range(H10q, int(0.45*SR), H10q//2):
                 for p in ((i0 - d) if d <= 0.3*SR else -1, i0 + d):
+                    if not (lo_q <= p <= hi_q): continue
                     if 0 <= p < min(i1 - int(0.3*SR), len(mono) - H10q):
                         v = lvq(p)
                         if v < best[0]: best = (v, p)
@@ -1988,6 +2030,13 @@ def cmd_splice(a):
             # a cauda da palavra velha não vazarem para dentro da mistura
             if tight0: xf0 = int(0.008*SR)
             if tight1: xf1 = int(0.008*SR)
+        # Borda caindo com a voz ORIGINAL ainda audível (cauda/ataque de palavra
+        # vizinha): fade de 3-15 ms soava como corte seco. 40 ms dissolvem a
+        # cauda sem engolir sílaba (a fala nova começa/termina em silêncio).
+        H10b = int(0.01*SR)
+        lvb = lambda p: 20*np.log10(np.sqrt((mono[max(0, p):max(0, p)+H10b]**2).mean()) + 1e-12)
+        if lvb(i0) > spk - 35: xf0 = max(xf0, int(0.040*SR))
+        if lvb(i1 - H10b) > spk - 35: xf1 = max(xf1, int(0.040*SR))
         for ch in (range(A.shape[1]) if stereo else [None]):
             oc = A[i0:i1, ch] if ch is not None else A[i0:i1]
             if MIX:

@@ -64,6 +64,7 @@ say "3/5  Bibliotecas Python"
 uv pip install --python "$VENV/bin/python" -q \
   f5-tts-mlx resemblyzer scikit-learn scipy soundfile num2words pedalboard \
   demucs torchaudio audio-separator audioread \
+  transformers rapidocr-onnxruntime \
   "setuptools<82" \
   && ok "instaladas" || { bad "falha ao instalar"; exit 1; }
 
