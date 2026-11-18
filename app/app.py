@@ -93,7 +93,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.5"
+APP_VERSION = "6.6"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -3786,7 +3786,142 @@ def _padrao_termo(texto: str) -> str:
     return r"\b" + r"[\s\-]*".join(partes) + r"\b"
 
 
-def montar_swaps(pares: list, overrides: dict | None = None) -> dict:
+PALAVRAS_COMUNS = {
+    "the", "a", "an", "of", "to", "and", "or", "in", "on", "at", "for", "with", "by",
+    "is", "it", "this", "that", "you", "your", "i", "we", "my", "our", "be", "are",
+    "was", "so", "but", "if", "as", "from", "not", "no", "do", "just", "all", "can",
+    "o", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "que", "com",
+    "el", "la", "los", "las", "y", "en", "con", "por", "para",
+}
+
+
+def _so_letras(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _esqueleto(s: str) -> str:
+    """Consoantes com fonética simples: "Honey Pick" e "Honey Peak" dão "hnpk"."""
+    s = _so_letras(s)
+    for a, b in (("ph", "f"), ("ck", "k"), ("gh", "g"), ("wh", "w"), ("q", "k"),
+                 ("c", "k"), ("z", "s"), ("x", "ks")):
+        s = s.replace(a, b)
+    s = re.sub(r"[aeiouy]+", "", s)
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
+def _limpa(t: str) -> str:
+    return t.strip(".,!?;:\"'()[]“”‘’").strip()
+
+
+def achar_grafias_parecidas(words: list, pares: list, regras: list) -> list:
+    """O transcritor escreve o nome do produto de jeitos diferentes ("Honey Pick",
+    "Honeypeak", "Honey Peek") e o nome às vezes tem uma palavra a mais que a
+    pessoa não digitou ("Gelatin"). Procura na transcrição (words_all) o que
+    ainda NÃO é pego pelas regras atuais e devolve sugestões para confirmar:
+    [{tipo, texto, achar, novo, n, tempos, contexto, nota, marcado}]."""
+    import difflib
+    regs = []
+    for f in regras:
+        try:
+            regs.append(re.compile(f, re.I))
+        except re.error:
+            pass
+    txt = [w[0] for w in words]
+    n_w = len(txt)
+    # trechos já pegos pelas regras (para não sugerir de novo e para achar o sufixo)
+    texto, pos = "", []
+    for i, t in enumerate(txt):
+        if texto:
+            texto += " "
+        pos.append((len(texto), len(texto) + len(t)))
+        texto += t
+    coberto = [False] * n_w
+    ocorr = []                         # (i_primeira, i_última) de cada ocorrência pega
+    for r in regs:
+        for m in r.finditer(texto):
+            ids = [i for i, (a, b) in enumerate(pos) if a < m.end() and b > m.start()]
+            if ids:
+                ocorr.append((ids[0], ids[-1]))
+                for i in ids:
+                    coberto[i] = True
+
+    def contexto(i0, i1):
+        a, b = max(0, i0 - 4), min(n_w, i1 + 5)
+        return " ".join(txt[a:b])
+
+    sug = []
+    for antigo, novo in pares:
+        alvo = _so_letras(antigo)
+        if len(alvo) < 4:
+            continue
+        esq = _esqueleto(antigo)
+        k = len(antigo.split())
+        # 1) grafias parecidas que as regras não pegam
+        cands = []
+        for m in sorted({max(1, k - 1), k, k + 1}):
+            for i in range(n_w - m + 1):
+                if any(coberto[i:i + m]):
+                    continue
+                pedaco = [_limpa(t) for t in txt[i:i + m]]
+                if not all(pedaco) or pedaco[0].lower() in PALAVRAS_COMUNS \
+                        or pedaco[-1].lower() in PALAVRAS_COMUNS:
+                    continue
+                s = _so_letras(" ".join(pedaco))
+                if abs(len(s) - len(alvo)) > max(2, int(0.35 * len(alvo))):
+                    continue
+                r1 = difflib.SequenceMatcher(None, s, alvo).ratio()
+                r2 = difflib.SequenceMatcher(None, _esqueleto(s), esq).ratio() if esq else 0.0
+                nota = max(r1, (r1 + r2) / 2 if r2 >= 0.8 else 0.0)
+                if nota >= 0.72:
+                    cands.append((nota, i, i + m - 1, " ".join(pedaco)))
+        # um candidato por trecho (o de nota mais alta)
+        cands.sort(key=lambda c: -c[0])
+        usados, grupos = set(), {}
+        for nota, i0, i1, t in cands:
+            if any(j in usados for j in range(i0, i1 + 1)):
+                continue
+            usados.update(range(i0, i1 + 1))
+            g = grupos.setdefault(t.lower(), {"tipo": "grafia", "texto": t, "achar": t, "de": antigo,
+                                              "novo": novo, "n": 0, "tempos": [],
+                                              "contexto": contexto(i0, i1), "nota": 0.0})
+            g["n"] += 1
+            g["tempos"].append(words[i0][1])
+            g["nota"] = max(g["nota"], round(nota, 2))
+        for g in grupos.values():
+            g["marcado"] = g["nota"] >= 0.85
+            sug.append(g)
+        # 2) palavra que quase sempre vem colada depois do nome ("Gelatin")
+        oc = [o for o in ocorr if _so_letras(" ".join(txt[o[0]:o[1] + 1])).startswith(alvo[:3])]
+        if len(oc) >= 2:
+            seg = {}
+            for i0, i1 in oc:
+                if i1 + 1 < n_w and not re.search(r"[.,!?;:]$", txt[i1]):
+                    p = _limpa(txt[i1 + 1])
+                    if p and p.lower() not in PALAVRAS_COMUNS and len(p) >= 3:
+                        seg.setdefault(p.lower(), [p, []])[1].append(i1 + 1)
+            for chave, (p, ids) in seg.items():
+                if len(ids) >= 2 and len(ids) >= 0.6 * len(oc):
+                    sug.append({"tipo": "nome completo", "texto": f"{antigo} {p}",
+                                "achar": f"{antigo} {p}", "novo": novo, "n": len(ids),
+                                "tempos": [words[i][1] for i in ids],
+                                "contexto": f"vem depois do nome em {len(ids)} de {len(oc)} vezes",
+                                "nota": round(len(ids) / len(oc), 2), "marcado": True})
+                    # a mesma palavra sozinha, longe do nome, também é o produto?
+                    depois_de_grafia = {i1 + 1 for _, _, i1, _ in cands if i1 + 1 < n_w}
+                    soltas = [i for i in range(n_w) if _limpa(txt[i]).lower() == chave
+                              and not coberto[i] and i not in ids and i not in depois_de_grafia]
+                    if 0 < len(soltas) <= 15:
+                        sug.append({"tipo": "sozinha", "texto": p, "achar": p, "novo": novo,
+                                    "n": len(soltas), "tempos": [words[i][1] for i in soltas],
+                                    "contexto": contexto(soltas[0], soltas[0]), "nota": 0.5,
+                                    "marcado": False})
+    ordem = {"nome completo": 0, "grafia": 1, "sozinha": 2}
+    sug.sort(key=lambda s: (ordem[s["tipo"]], -s["n"]))
+    return sug
+
+
+def montar_swaps(pares: list, overrides: dict | None = None,
+                 extras: list | None = None) -> dict:
     """Transforma a lista simples (antigo -> novo) no swaps.json da skill.
 
     Quando os dois lados estão em minúsculas, entra antes uma regra só para a
@@ -3795,6 +3930,13 @@ def montar_swaps(pares: list, overrides: dict | None = None) -> dict:
     reescritas (texto exato da transcrição -> texto novo), vindas do parecer.
     """
     terms = []
+    # grafias confirmadas na revisão (o transcritor escreveu o nome de outro
+    # jeito, ou o nome tem uma palavra a mais): entram antes, a mais longa
+    # primeiro, para "Honey Pick Gelatin" sair inteiro e não sobrar "Gelatin"
+    for achar, novo in sorted(extras or [], key=lambda x: -len(x[0])):
+        if achar.strip() and novo.strip():
+            terms.append({"find": _padrao_termo(achar.strip()), "replace": novo.strip(),
+                          "ignorecase": True})
     for antigo, novo in pares:
         antigo, novo = antigo.strip(), novo.strip()
         if not antigo or not novo:
@@ -7839,6 +7981,8 @@ class App(ctk.CTk):
         self.vsl_steps: dict = {}
         self.vsl_resultado: dict = {}
         self.vsl_overrides: dict = {}    # frase exata da transcrição -> reescrita
+        self.vsl_variantes: list = []    # grafias do nome antigo confirmadas: (achar, novo)
+        self._vsl_sug: list = []         # sugestões mostradas na revisão: (sugestão, BooleanVar)
         self.vsl_analise: tuple | None = None   # (áudio, idioma, música) já analisados
 
         self._wraps: list = []       # rótulos que quebram linha com a janela
@@ -9381,6 +9525,9 @@ class App(ctk.CTk):
                                              font=ctk.CTkFont(size=11))
         self.vsl_review_box.pack(fill="x", padx=14, pady=(8, 8))
         self.vsl_review_box.configure(state="disabled")
+        # grafias parecidas com o nome antigo que o transcritor escreveu diferente
+        self.vsl_var_box = ctk.CTkFrame(card, fg_color="transparent", height=4)
+        self.vsl_var_box.pack(fill="x", padx=14, pady=(0, 6))
         rrow = ctk.CTkFrame(card, fg_color="transparent")
         rrow.pack(fill="x", padx=14, pady=(0, 12))
         self.vsl_gen_btn = ctk.CTkButton(
@@ -15639,7 +15786,8 @@ class App(ctk.CTk):
         pares = [(a, b) for a, b in self._vsl_pares() if a and b]
         return VslRunner(
             self.vsl_env, self.vsl_work, self.vsl_src, self.cfg["vsl_lang"],
-            bool(self.vsl_music.get()), montar_swaps(pares, self.vsl_overrides),
+            bool(self.vsl_music.get()), montar_swaps(pares, self.vsl_overrides,
+                                                     self.vsl_variantes),
             self.outdir,
             on_step=lambda c, e, d: self.after(0, lambda: self._vsl_on_step(c, e, d)),
             on_log=lambda l: self.after(0, lambda: self._vsl_log_add(l)),
@@ -15679,6 +15827,7 @@ class App(ctk.CTk):
             self.vsl_work = (Path(self.outdir) / "VSL"
                              / f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
             self.vsl_overrides = {}
+            self.vsl_variantes = []
         self._vsl_reset_steps()
         self._vsl_log_clear()
         self.vsl_resultado = {}
@@ -15694,6 +15843,14 @@ class App(ctk.CTk):
     def _vsl_gerar(self):
         if self.vsl_fase != 2 or self.vsl_runner is None:
             return
+        pendente = ({a.lower() for a, _ in self._vsl_variantes_marcadas()}
+                    - {a.lower() for a, _ in self.vsl_variantes})
+        if pendente:
+            if messagebox.askyesno(APP_NAME, "Há grafias do nome antigo marcadas que ainda "
+                                   "não entraram no plano. Aplicar antes de gerar?\n\n"
+                                   + "\n".join(sorted(pendente)), parent=self):
+                self._vsl_aplicar_variantes()
+                return
         self.vsl_runner_fase = 2
         self._vsl_set_state(3)
         self.vsl_status.configure(text="Regravando as frases alteradas...",
@@ -15758,6 +15915,68 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    def _vsl_mostrar_variantes(self) -> int:
+        """Lista o que parece o nome antigo escrito de outro jeito; devolve quantas."""
+        for w in self.vsl_var_box.winfo_children():
+            w.destroy()
+        self._vsl_sug = []
+        try:
+            words = json.loads((self.vsl_work / "words_all.json").read_text("utf-8"))
+        except Exception:
+            return 0
+        pares = [(a, b) for a, b in self._vsl_pares() if a and b]
+        regras = [t["find"] for t in montar_swaps(pares, None, self.vsl_variantes)["terms"]]
+        sug = achar_grafias_parecidas(words, pares, regras)
+        if not sug and not self.vsl_variantes:
+            return 0
+        ctk.CTkLabel(self.vsl_var_box, text="O nome antigo pode estar escrito de outro jeito "
+                     "na transcrição. Marque o que É o produto:", text_color=AMBER,
+                     anchor="w", justify="left", font=ctk.CTkFont(size=12, weight="bold")
+                     ).pack(anchor="w", pady=(4, 2))
+        for achar, novo in self.vsl_variantes:
+            v = tk.BooleanVar(value=True)
+            ctk.CTkCheckBox(self.vsl_var_box, text=f"incluída: “{achar}”  →  {novo}", variable=v,
+                            checkbox_width=16, checkbox_height=16, text_color=GREEN,
+                            font=ctk.CTkFont(size=11)).pack(anchor="w", pady=1)
+            self._vsl_sug.append(({"tipo": "incluída", "achar": achar, "novo": novo}, v))
+        rotulo = {"nome completo": "nome completo", "grafia": "parecido com “{de}”",
+                  "sozinha": "palavra sozinha"}
+        for s_ in sug:
+            v = tk.BooleanVar(value=bool(s_["marcado"]))
+            quando = (", ".join(fmt_time(t) for t in s_["tempos"][:5])
+                      + (" …" if len(s_["tempos"]) > 5 else ""))
+            ctk.CTkCheckBox(self.vsl_var_box, variable=v, checkbox_width=16, checkbox_height=16,
+                            text=f"{rotulo[s_['tipo']].format(de=s_.get('de', ''))}: “{s_['texto']}”  ·  {s_['n']}x  ·  {quando}\n"
+                                 f"     {s_['contexto']}",
+                            text_color=TXT, font=ctk.CTkFont(size=11)).pack(anchor="w", pady=1)
+            self._vsl_sug.append((s_, v))
+        ctk.CTkButton(self.vsl_var_box, text="  Aplicar as marcadas e refazer o plano",
+                      image=icon("refresh", 13, INK), compound="left", height=30, width=280,
+                      fg_color=AMBER, hover_color=ACCENT_HOVER, text_color=INK,
+                      font=ctk.CTkFont(size=12, weight="bold"),
+                      command=self._vsl_aplicar_variantes).pack(anchor="w", pady=(6, 2))
+        return len(sug)
+
+    def _vsl_variantes_marcadas(self) -> list:
+        """(achar, novo) do que está marcado; grafia parecida também leva junto a
+        palavra a mais do nome completo ("Honey Pick" + "Gelatin")."""
+        marc = [s_ for s_, v in self._vsl_sug if v.get()]
+        sufixos = [s_["achar"].split()[-1] for s_ in marc if s_["tipo"] == "nome completo"]
+        out = []
+        for s_ in marc:
+            out.append((s_["achar"], s_["novo"]))
+            if s_["tipo"] == "grafia":
+                out += [(f"{s_['achar']} {p}", s_["novo"]) for p in sufixos]
+        vistos, final = set(), []
+        for a, b in out:
+            if a.lower() not in vistos:
+                vistos.add(a.lower()); final.append((a, b))
+        return final
+
+    def _vsl_aplicar_variantes(self):
+        self.vsl_variantes = self._vsl_variantes_marcadas()
+        self._vsl_analisar()          # a transcrição já existe: só refaz o plano
+
     def _vsl_fill_review(self, r: dict):
         trocas = r.get("trocas", [])
         dur = r.get("duracao", 0.0)
@@ -15785,6 +16004,13 @@ class App(ctk.CTk):
                        "jeito — abra a transcrição) e analise de novo.")
         self.vsl_review_box.configure(state="disabled")
         self.vsl_gen_btn.configure(state="normal" if trocas else "disabled")
+        n = self._vsl_mostrar_variantes()
+        if n:
+            atual = self.vsl_review_warn.cget("text")
+            self.vsl_review_warn.configure(
+                text=(atual + "\n" if atual else "") +
+                f"• achei {n} jeito(s) parecido(s) de escrever o nome antigo que a troca "
+                "ainda não pega — confira e marque abaixo")
 
     def _vsl_fill_result(self, r: dict):
         saida = r.get("saida", "")
