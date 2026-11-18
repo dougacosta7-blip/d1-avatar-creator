@@ -93,7 +93,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.6.1"
+APP_VERSION = "6.6.2"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -3921,7 +3921,7 @@ def achar_grafias_parecidas(words: list, pares: list, regras: list) -> list:
 
 
 def montar_swaps(pares: list, overrides: dict | None = None,
-                 extras: list | None = None) -> dict:
+                 extras: list | None = None, falados: dict | None = None) -> dict:
     """Transforma a lista simples (antigo -> novo) no swaps.json da skill.
 
     Quando os dois lados estão em minúsculas, entra antes uma regra só para a
@@ -3947,7 +3947,7 @@ def montar_swaps(pares: list, overrides: dict | None = None,
         terms.append({"find": _padrao_termo(antigo), "replace": novo,
                       "ignorecase": True})
     return {"terms": terms, "grammar": [],
-            "line_overrides": dict(overrides or {}), "spoken": {}}
+            "line_overrides": dict(overrides or {}), "spoken": dict(falados or {})}
 
 
 def ler_srt(caminho: Path) -> list:
@@ -4276,6 +4276,22 @@ class VslRunner:
             except Exception:
                 lista = []
             frases = "; ".join(str(p.get("texto", ""))[:60] for p in lista[:3])
+            # a mesma palavra do termo novo "faltando" em quase todas: não é falta
+            # de tempo, é pronúncia (a voz fala, o transcritor escreve outra coisa)
+            novos = " ".join(t.get("replace", "") for t in self.swaps.get("terms", [])).lower()
+            cont: dict = {}
+            for p in lista:
+                for w in p.get("faltou") or []:
+                    cont[str(w).lower()] = cont.get(str(w).lower(), 0) + 1
+            if cont:
+                w, n = max(cont.items(), key=lambda x: x[1])
+                if n >= max(2, len(lista) * 0.6) and w in novos.split():
+                    raise RuntimeError(
+                        f"a conferência não reconheceu “{w}” em {n} de {len(lista)} frases "
+                        "regravadas. A voz provavelmente falou, mas de um jeito que o "
+                        "transcritor escreve diferente. Preencha “como se fala” na troca "
+                        "com o termo do jeito que ele SOA (ex.: Jell → Gel) e clique em "
+                        "Analisar de novo: só essas frases são refeitas")
             raise RuntimeError(
                 f"{len(lista)} frase(s) não couberam no tempo original mesmo "
                 f"depois de 4 tentativas ({frases}). Use um termo novo mais "
@@ -9462,8 +9478,8 @@ class App(ctk.CTk):
                                        justify="left", wraplength=440,
                                        font=ctk.CTkFont(size=11))
         self.vsl_status.pack(side="left", padx=12)
-        for antigo, novo in self.cfg.get("vsl_swaps") or []:
-            self._vsl_add_row(antigo, novo)
+        for linha in self.cfg.get("vsl_swaps") or []:
+            self._vsl_add_row(*(list(linha) + ["", "", ""])[:3])
         if not self.vsl_rows:
             self._vsl_add_row()
 
@@ -9639,7 +9655,7 @@ class App(ctk.CTk):
         self._vsl_set_state(0)
 
     # -- linhas de troca ------------------------------------------------------
-    def _vsl_add_row(self, antigo: str = "", novo: str = ""):
+    def _vsl_add_row(self, antigo: str = "", novo: str = "", falado: str = ""):
         row = ctk.CTkFrame(self.vsl_rows_box, fg_color="transparent")
         row.pack(fill="x", pady=2)
         e1 = ctk.CTkEntry(row, height=32, fg_color=GLASS_2, border_color=BORDER,
@@ -9650,6 +9666,15 @@ class App(ctk.CTk):
         e2 = ctk.CTkEntry(row, height=32, fg_color=GLASS_2, border_color=BORDER,
                           text_color=TXT, placeholder_text="Palavra nova")
         e2.pack(side="left", fill="x", expand=True)
+        # como a voz deve falar o termo novo ("Jell" lido como "gel"): o texto e a
+        # legenda continuam com a grafia certa, só a voz usa esta forma
+        e3 = ctk.CTkEntry(row, height=32, width=190, fg_color=GLASS_2, border_color=BORDER,
+                          text_color=TXT, placeholder_text="como se fala (opcional)")
+        e3.pack(side="left", padx=(6, 0))
+        Tooltip(e3, "Opcional. Escreva o termo novo do jeito que ele SOA, quando a voz "
+                    "ou a conferência erram a pronúncia. Ex.: Honey Jell Power → "
+                    "“Honey Gel Power”. O texto, o SRT e as legendas continuam com a "
+                    "grafia certa.")
         ctk.CTkButton(row, text="", image=icon("x", 12, TXT_DIM), width=30,
                       height=30, fg_color=GLASS_2, hover_color=RED,
                       command=lambda: self._vsl_remove_row(row)).pack(
@@ -9658,9 +9683,11 @@ class App(ctk.CTk):
             e1.insert(0, antigo)
         if novo:
             e2.insert(0, novo)
-        for e in (e1, e2):
+        if falado:
+            e3.insert(0, falado)
+        for e in (e1, e2, e3):
             e.bind("<KeyRelease>", lambda _e: self._vsl_save_rows())
-        self.vsl_rows.append((row, e1, e2))
+        self.vsl_rows.append((row, e1, e2, e3))
         if not antigo:
             e1.focus_set()
         self.after(20, self._ajustar_rolagem_suave)
@@ -9679,15 +9706,35 @@ class App(ctk.CTk):
 
     def _vsl_pares(self) -> list:
         out = []
-        for _row, e1, e2 in self.vsl_rows:
+        for r in self.vsl_rows:
             try:
-                out.append((e1.get().strip(), e2.get().strip()))
+                out.append((r[1].get().strip(), r[2].get().strip()))
             except Exception:
                 pass
         return out
 
+    def _vsl_falados(self) -> dict:
+        """{termo novo: como a voz deve falar} das linhas com pronúncia."""
+        out = {}
+        for r in self.vsl_rows:
+            try:
+                novo, falado = r[2].get().strip(), r[3].get().strip()
+            except Exception:
+                continue
+            if novo and falado and falado != novo:
+                out[novo] = falado
+        return out
+
     def _vsl_save_rows(self):
-        self.cfg["vsl_swaps"] = [[a, b] for a, b in self._vsl_pares() if a or b]
+        linhas = []
+        for r in self.vsl_rows:
+            try:
+                a, b, f = r[1].get().strip(), r[2].get().strip(), r[3].get().strip()
+            except Exception:
+                continue
+            if a or b:
+                linhas.append([a, b, f] if f else [a, b])
+        self.cfg["vsl_swaps"] = linhas
         save_cfg(self.cfg)
 
     def _vsl_lang_changed(self, valor: str):
@@ -15804,7 +15851,8 @@ class App(ctk.CTk):
         return VslRunner(
             self.vsl_env, self.vsl_work, self.vsl_src, self.cfg["vsl_lang"],
             bool(self.vsl_music.get()), montar_swaps(pares, self.vsl_overrides,
-                                                     self.vsl_variantes),
+                                                     self.vsl_variantes,
+                                                     self._vsl_falados()),
             self.outdir,
             on_step=lambda c, e, d: self.after(0, lambda: self._vsl_on_step(c, e, d)),
             on_log=lambda l: self.after(0, lambda: self._vsl_log_add(l)),
