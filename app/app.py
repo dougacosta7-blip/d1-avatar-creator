@@ -93,7 +93,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.6"
+APP_VERSION = "6.6.1"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -9467,6 +9467,23 @@ class App(ctk.CTk):
         if not self.vsl_rows:
             self._vsl_add_row()
 
+        # troca de potes: sempre à vista (abre com o áudio desta sessão ou
+        # reabre um projeto já feito, achando a pasta de trabalho do vídeo)
+        card, head = self._step_card("", "film", "Trocar o pote no vídeo", parent=v,
+                                     hint="usa o áudio novo; imagens e vídeos no Higgsfield")
+        self.vsl_potes_card = card
+        linha = ctk.CTkFrame(card, fg_color="transparent")
+        linha.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkButton(linha, text="  Abrir troca de potes", image=icon("film", 14, INK),
+                      compound="left", height=34, width=210, corner_radius=R_CTRL,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      font=ctk.CTkFont(size=12, weight="bold"),
+                      command=self._vsl_trocar_potes).pack(side="left")
+        self._hint(linha, "Primeiro troque os termos do MP4 aqui em cima (o pote novo entra "
+                          "por cima do vídeo com o áudio novo). Depois, mesmo em outro dia, é "
+                          "só abrir: o app acha o trabalho feito daquele vídeo.",
+                   margem=480).pack(side="left", padx=12)
+
         # 3. andamento
         card, head = self._step_card("", "loader", "Andamento", parent=v)
         self.vsl_prog_card = card
@@ -16039,19 +16056,51 @@ class App(ctk.CTk):
             self.vsl_lip_row.pack_forget()
             self.vsl_pote_row.pack_forget()
 
+    def _vsl_achar_trabalho(self, video: str) -> Path | None:
+        """Pasta de trabalho mais nova deste vídeo com o áudio novo pronto."""
+        stem = re.sub(r"[^\w\-.]+", "_", Path(video).stem)[:40] or "vsl"
+        cands = []
+        for base in {Path(self.outdir), Path(video).parent}:
+            pasta = base / "VSL"
+            if pasta.is_dir():
+                cands += [p for p in pasta.iterdir() if p.is_dir() and p.name.startswith(stem + "_")
+                          if (p / "saida.wav").exists() and (p / "words_all.json").exists()]
+        return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+
     def _vsl_trocar_potes(self):
-        """Abre a janela de troca de potes com o vídeo e o áudio novo desta VSL."""
-        saida = self.vsl_resultado.get("saida", "")
-        if not (saida and os.path.exists(saida) and os.path.exists(self.vsl_src)):
-            messagebox.showinfo(APP_NAME, "Gere o áudio novo primeiro.", parent=self)
-            return
+        """Abre a troca de potes: com o áudio novo desta sessão ou reabrindo um
+        trabalho já feito do mesmo vídeo."""
         jan = getattr(self, "_potes_janela", None)
         if jan is not None and jan.winfo_exists():
             jan.lift(); jan.focus_force()
             return
+        video_ext = (".mp4", ".mov", ".m4v")
+        saida = self.vsl_resultado.get("saida", "")
+        video, work, audio = self.vsl_src, self.vsl_work, saida
+        sessao_ok = (saida and os.path.exists(saida) and video and os.path.exists(video)
+                     and Path(video).suffix.lower() in video_ext and work)
+        if not sessao_ok:
+            if not (video and Path(video).suffix.lower() in video_ext and os.path.exists(video)):
+                video = filedialog.askopenfilename(
+                    parent=self, title="Vídeo da VSL (o MP4 original, com o pote antigo)",
+                    filetypes=[("Vídeo", "*.mp4 *.mov *.m4v")])
+                if not video:
+                    return
+            work = self._vsl_achar_trabalho(video)
+            if work is None:
+                pasta = filedialog.askdirectory(
+                    parent=self, title="Pasta de trabalho da troca de termos deste vídeo "
+                                       "(dentro de VSL, na pasta de saída)")
+                work = Path(pasta) if pasta else None
+            if work is None or not (work / "saida.wav").exists():
+                messagebox.showinfo(
+                    APP_NAME, "Não achei o áudio novo deste vídeo.\n\nFaça primeiro a troca "
+                    "de termos dele aqui na aba VSL (Analisar e Gerar áudio novo): a troca "
+                    "de potes monta o vídeo com esse áudio.", parent=self)
+                return
+            audio = str(work / "saida.wav")
         pares = [(a, b) for a, b in self._vsl_pares() if a and b]
-        self._potes_janela = PotesJanela(self, self.vsl_src, saida, self.vsl_work, pares,
-                                         self.outdir)
+        self._potes_janela = PotesJanela(self, video, audio, work, pares, self.outdir)
 
     def _vsl_lipsync(self):
         """Manda vídeo original + áudio novo para o Lipsync da HeyGen."""
