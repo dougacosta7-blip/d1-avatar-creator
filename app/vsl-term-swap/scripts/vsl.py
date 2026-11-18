@@ -1846,6 +1846,16 @@ def cmd_splice(a):
                 if graw:
                     off = max(0.0, graw[0][1] - 0.08)
                     end = min(len(g)/SR, graw[-1][2] + 0.12)
+                    # O ASR marca o fim da última palavra cedo (decaimento,
+                    # "-er", "-s" final): cortar ali deixava a voz a -5..-14 dB
+                    # do pico e soava como corte seco no fim da frase. Estende
+                    # até a voz cair 40 dB abaixo do pico, + 60 ms de folga.
+                    H10e = int(0.01*SR); nfe = len(g)//H10e
+                    if nfe > 10:
+                        efe = 20*np.log10(np.abs(g[:nfe*H10e]).reshape(nfe, H10e).max(1) + 1e-9)
+                        act = np.where(efe > efe.max() - 40)[0]
+                        if len(act):
+                            end = min(len(g)/SR, max(end, (act[-1]+1)*0.01 + 0.06))
                     if end - off >= 0.15:
                         g = g[int(off*SR):int(end*SR)]
                         gwords = [(w, a-off, b-off) for w, a, b in graw]
@@ -1899,6 +1909,32 @@ def cmd_splice(a):
         # Clampar aqui cobre as três fontes de borda de uma vez.
         i0 = max(0, min(i0, len(A)))
         i1 = max(i0, min(i1, len(A)))
+        # Borda inicial caindo com a voz ORIGINAL ainda soando (cauda da palavra
+        # anterior, "could…"/"man…", ou o ataque da 1ª palavra, "Be-cause"): o
+        # ASR erra os tempos e a janela decepava a voz a -5..-20 dB — corte seco
+        # ouvido no começo da troca. Move i0 para o ponto quieto mais próximo
+        # (até 0.3 s antes ou 0.45 s depois) e ajusta o head junto.
+        H10q = int(0.01*SR)
+        lvq = lambda p: 20*np.log10(np.sqrt((mono[p:p+H10q]**2).mean()) + 1e-12)
+        limq = spk - 34
+        if 0 <= i0 < len(mono) - H10q and lvq(i0) > limq:
+            novo = None; best = (lvq(i0), i0)
+            for d in range(H10q, int(0.45*SR), H10q//2):
+                for p in ((i0 - d) if d <= 0.3*SR else -1, i0 + d):
+                    if 0 <= p < min(i1 - int(0.3*SR), len(mono) - H10q):
+                        v = lvq(p)
+                        if v < best[0]: best = (v, p)
+                        if v <= limq:
+                            novo = p; break
+                if novo is not None: break
+            # sem ponto abaixo do limite: o mais quieto do intervalo, se ganhar
+            # pelo menos 12 dB sobre a borda original
+            if novo is None and best[0] <= lvq(i0) - 12:
+                novo = best[1]
+            if novo is not None:
+                if w_head is not None:
+                    w_head = max(0, w_head + (i0 - novo))
+                i0 = novo
         L = i1-i0
 
         # Encaixe com âncoras: as palavras que não mudaram voltam para o
