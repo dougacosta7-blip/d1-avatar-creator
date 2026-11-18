@@ -60,6 +60,7 @@ import http.client
 import http.server
 import json
 import math
+import glob
 import os
 import platform
 import queue
@@ -93,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.6.2"
+APP_VERSION = "6.6.4"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -2218,6 +2219,11 @@ class _LoteRecusado(RuntimeError):
     pass
 
 
+class ProblemasGeracao(RuntimeError):
+    """A geração terminou (ou parou cedo) com frases que a conferência
+    reprovou. Não é erro fatal: o usuário ouve e decide."""
+
+
 class JobCancelado(RuntimeError):
     """Levantada quando o usuário cancela um job em andamento."""
     pass
@@ -4122,6 +4128,13 @@ class VslRunner:
         self.proc: subprocess.Popen | None = None
         self.cancelado = False
         self.resultado: dict = {}
+        # palavras que o usuário ouviu no áudio e a conferência não reconhece
+        self.ignorar: list[str] = []
+        self.rodada = 0          # sobe a cada "Refazer só essas" (sementes novas)
+        self.retempo_units: list[str] = []   # frases para corrigir o tempo
+        self.pular_textos: list[str] = []    # frases que não são faladas ali
+        self.problemas: list = []
+        self.parada: dict | None = None
 
     # -- controle ------------------------------------------------------------
     def start(self, fase: int):
@@ -4195,11 +4208,18 @@ class VslRunner:
                 self._analisar()
             elif fase == 3:
                 self._replanejar()
+            elif fase == 4:
+                self._aceitar_e_terminar()
+            elif fase == 5:
+                self._corrigir_tempo()
+                self._gerar()
             else:
                 self._gerar()
             self.on_done(self.resultado, "")
         except JobCancelado:
             self.on_done(None, "cancelado")
+        except ProblemasGeracao:
+            self.on_done(None, "problemas")
         except Exception as exc:
             self.on_done(None, str(exc))
 
@@ -4266,37 +4286,65 @@ class VslRunner:
             if m:
                 self.on_progress(int(m.group(1)) / max(1, int(m.group(2))))
 
+        extra = ["--parar-cedo", "6"]
+        if self.ignorar:
+            extra += ["--ignorar", ",".join(self.ignorar)]
+        if self.rodada:
+            extra += ["--rodada", str(self.rodada)]
         self._exec(self._vsl("generate", str(self.work), "--tries", "4",
-                             "--lang", self.lang), "gerar", progresso)
+                             "--lang", self.lang, *extra), "gerar", progresso)
         self.on_progress(None)
+        self.problemas, self.parada = [], None
+        try:
+            self.parada = json.loads((self.work / "generate_parada.json").read_text("utf-8"))
+        except Exception:
+            self.parada = None
         problemas = self.work / "generate_problemas.json"
         if problemas.exists():
             try:
-                lista = json.loads(problemas.read_text("utf-8"))
+                self.problemas = json.loads(problemas.read_text("utf-8"))
             except Exception:
-                lista = []
-            frases = "; ".join(str(p.get("texto", ""))[:60] for p in lista[:3])
-            # a mesma palavra do termo novo "faltando" em quase todas: não é falta
-            # de tempo, é pronúncia (a voz fala, o transcritor escreve outra coisa)
-            novos = " ".join(t.get("replace", "") for t in self.swaps.get("terms", [])).lower()
-            cont: dict = {}
-            for p in lista:
-                for w in p.get("faltou") or []:
-                    cont[str(w).lower()] = cont.get(str(w).lower(), 0) + 1
-            if cont:
-                w, n = max(cont.items(), key=lambda x: x[1])
-                if n >= max(2, len(lista) * 0.6) and w in novos.split():
-                    raise RuntimeError(
-                        f"a conferência não reconheceu “{w}” em {n} de {len(lista)} frases "
-                        "regravadas. A voz provavelmente falou, mas de um jeito que o "
-                        "transcritor escreve diferente. Preencha “como se fala” na troca "
-                        "com o termo do jeito que ele SOA (ex.: Jell → Gel) e clique em "
-                        "Analisar de novo: só essas frases são refeitas")
-            raise RuntimeError(
-                f"{len(lista)} frase(s) não couberam no tempo original mesmo "
-                f"depois de 4 tentativas ({frases}). Use um termo novo mais "
-                "curto, ou troque menos palavras nessa frase, e analise de novo")
+                self.problemas = []
+        if self.parada or self.problemas:
+            self.on_step("gerar", "fail", "")
+            raise ProblemasGeracao()
+        self._finalizar()
 
+    def _corrigir_tempo(self):
+        """Transcreve de novo só a vizinhança das frases com tempo impossível,
+        acerta o início/fim delas e refaz o plano. Frase que não é falada ali
+        (linha inventada pelo transcritor) fica com o áudio original."""
+        for chave, _nome in VSL_ETAPAS[:3]:
+            self.on_step(chave, "ok", "")
+        self._exec(self._vsl("retempo", str(self.work), "--units",
+                             ",".join(self.retempo_units), "--lang", self.lang), "refinar")
+        try:
+            res = json.loads((self.work / "retempo.json").read_text("utf-8"))
+        except Exception:
+            res = {}
+        self.pular_textos = [str(t) for t in res.get("_textos") or []]
+        for t in self.pular_textos:
+            self.swaps.setdefault("line_overrides", {})[t] = t
+        self.on_step("locutores", "ok", "")
+        try:
+            self._planejar()
+        except RuntimeError as exc:
+            if "Nenhuma troca aplicada" in str(exc):
+                raise RuntimeError("depois de corrigir o tempo não sobrou nenhuma frase "
+                                   "para trocar") from exc
+            raise
+
+    def _aceitar_e_terminar(self):
+        """O usuário ouviu as frases reprovadas e aceitou como estão."""
+        for chave, _nome in VSL_ETAPAS[:7]:
+            self.on_step(chave, "ok", "")
+        try:
+            (self.work / "generate_problemas.json").unlink()
+        except FileNotFoundError:
+            pass
+        self._finalizar()
+
+    def _finalizar(self):
         splice = self._exec(self._vsl("splice", str(self.work), "--lang",
                                       self.lang), "emendar")
         m = re.search(r"(?:master preservado bit a bit|intacto bit a bit): "
@@ -15888,9 +15936,17 @@ class App(ctk.CTk):
                   and (self.vsl_work / "words_all.json").exists()
                   and (self.vsl_work / "preflight.json").exists())
         if not rapido:
-            stem = re.sub(r"[^\w\-.]+", "_", Path(self.vsl_src).stem)[:40] or "vsl"
-            self.vsl_work = (Path(self.outdir) / "VSL"
-                             / f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
+            # análise feita antes (app fechado no meio): reaproveita em vez de
+            # separar e transcrever tudo de novo; as frases já boas também ficam
+            antiga = self._vsl_achar_analise(assinatura)
+            if antiga is not None:
+                self.vsl_work = antiga
+                self.vsl_analise = assinatura
+                rapido = True
+            else:
+                stem = re.sub(r"[^\w\-.]+", "_", Path(self.vsl_src).stem)[:40] or "vsl"
+                self.vsl_work = (Path(self.outdir) / "VSL"
+                                 / f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
             self.vsl_overrides = {}
             self.vsl_variantes = []
         self._vsl_reset_steps()
@@ -15904,6 +15960,70 @@ class App(ctk.CTk):
             "Analisando. A separação e a transcrição levam alguns minutos numa "
             "VSL longa.", text_color=TXT_DIM)
         self.vsl_runner.start(self.vsl_runner_fase)
+
+    @staticmethod
+    def _vsl_marca_fonte(src: str) -> dict:
+        st = os.stat(src)
+        return {"src": str(Path(src).resolve()), "size": st.st_size, "mtime": int(st.st_mtime)}
+
+    def _vsl_achar_analise(self, assinatura) -> Path | None:
+        """Pasta de uma análise completa deste mesmo áudio (mesmo idioma e mesma
+        opção de música). Pergunta antes de usar."""
+        src, lang, music = assinatura
+        stem = re.sub(r"[^\w\-.]+", "_", Path(src).stem)[:40] or "vsl"
+        # a análise pode ter sido feita com OUTRA pasta de saída: procura na
+        # atual, ao lado do vídeo, nas pastas já usadas e em */VSL da Área de
+        # Trabalho/Documentos/Downloads (até 3 níveis)
+        bases = [Path(self.outdir) / "VSL", Path(src).parent / "VSL",
+                 Path(src).parent.parent / "VSL"]
+        bases += [Path(b) for b in (self.cfg.get("vsl_pastas") or [])]
+        for raiz in ("Desktop", "Documents", "Downloads", "OneDrive/Desktop",
+                     "OneDrive/Área de Trabalho"):
+            r_ = Path.home() / raiz
+            for nivel in ("VSL", "*/VSL", "*/*/VSL", "*/*/*/VSL"):
+                try:
+                    bases += list(r_.glob(nivel))
+                except Exception:
+                    pass
+        vistos, pastas = set(), []
+        for b in bases:
+            try:
+                for d in b.glob(f"{glob.escape(stem)}_*"):
+                    k = str(d.resolve()).lower()
+                    if k not in vistos and d.is_dir():
+                        vistos.add(k)
+                        pastas.append(d)
+            except Exception:
+                pass
+        # mais recente primeiro (o nome termina em _AAAAMMDD_HHMMSS)
+        pastas.sort(key=lambda d: d.name[-15:], reverse=True)
+        try:
+            marca = self._vsl_marca_fonte(src)
+        except OSError:
+            return None
+        for d in pastas:
+            if not ((d / "words_all.json").exists() and (d / "preflight.json").exists()
+                    and (d / "units.json").exists()):
+                continue
+            try:
+                info = json.loads((d / "analise_app.json").read_text("utf-8"))
+                if (info.get("fonte") != marca or info.get("lang") != lang
+                        or bool(info.get("music")) != bool(music)):
+                    continue
+            except FileNotFoundError:
+                # pasta de versão antiga: confere o que dá (música separada ou não)
+                if (d / "bg.wav").exists() != bool(music):
+                    continue
+            except Exception:
+                continue
+            quando = time.strftime("%d/%m %H:%M", time.localtime(d.stat().st_mtime))
+            if messagebox.askyesno(
+                    APP_NAME, f"Este áudio já foi analisado ({quando}).\n\nUsar essa "
+                    "análise? Leva segundos em vez de minutos, e as frases que já ficaram "
+                    "boas não são regravadas.\n\nNão = analisar tudo do zero.", parent=self):
+                return d
+            return None
+        return None
 
     def _vsl_gerar(self):
         if self.vsl_fase != 2 or self.vsl_runner is None:
@@ -15922,6 +16042,193 @@ class App(ctk.CTk):
                                   text_color=TXT_DIM)
         self.vsl_runner.start(2)
 
+    def _vsl_rodar(self, fase: int, texto: str):
+        self.vsl_runner_fase = fase
+        self._vsl_set_state(3)
+        self.vsl_status.configure(text=texto, text_color=TXT_DIM)
+        self.vsl_runner.start(fase)
+
+    def _vsl_mostrar_problemas(self):
+        """Frases que a conferência reprovou: ouvir e decidir, em vez de perder
+        a geração inteira por causa de uma palavra que o transcritor escreve
+        diferente (marca nova quase sempre)."""
+        r = self.vsl_runner
+        if r is None:
+            return
+        work, probs, parada = r.work, list(r.problemas), r.parada
+        cont: dict = {}
+        for p_ in probs:
+            for w in {str(x).lower() for x in p_.get("faltou") or []
+                      if not str(x).startswith("(")}:
+                cont[w] = cont.get(w, 0) + 1
+        palavra = (parada or {}).get("palavra") or ""
+        if not palavra and cont:
+            w, n = max(cont.items(), key=lambda x: x[1])
+            if n >= max(2, 0.6 * len(probs)):
+                palavra = w
+
+        jan = ctk.CTkToplevel(self, fg_color=BG)
+        jan.title("Frases para ouvir")
+        jan.transient(self)
+        jan.geometry("780x620")
+        if parada:
+            topo = (f"Parei depois de {parada.get('feitas')} de {parada.get('total')} frases: "
+                    f"a conferência não achou “{palavra}” em quase todas. Assim você não "
+                    "espera horas por um problema que se repete.")
+        else:
+            topo = (f"{len(probs)} frase(s) foram regravadas, mas a conferência acha que falta "
+                    "palavra nelas. Muitas vezes a palavra está lá e é o transcritor que "
+                    "escreve diferente.")
+        ctk.CTkLabel(jan, text=topo, text_color=AMBER, wraplength=740, justify="left",
+                     anchor="w", font=ctk.CTkFont(size=13, weight="bold")
+                     ).pack(fill="x", padx=16, pady=(14, 4))
+        ctk.CTkLabel(jan, text="Ouça. Ruins: “Refazer só essas” regrava só elas, com "
+                     "tentativas novas (pode clicar de novo se alguma continuar ruim). "
+                     "Boas: “está bom: terminar”.",
+                     text_color=TXT_DIM, wraplength=740, justify="left", anchor="w",
+                     font=ctk.CTkFont(size=12)).pack(fill="x", padx=16, pady=(0, 8))
+        lista = ctk.CTkScrollableFrame(jan, fg_color=GLASS_3)
+        lista.pack(fill="both", expand=True, padx=16)
+        for p_ in probs:
+            linha = ctk.CTkFrame(lista, fg_color="transparent")
+            linha.pack(fill="x", pady=3)
+            wav = work / "gen" / f"{p_.get('u', '')}.wav"
+            ctk.CTkButton(linha, text="▶ Ouvir", width=74, fg_color=ACCENT,
+                          hover_color=ACCENT_HOVER, text_color=INK,
+                          state="normal" if wav.exists() else "disabled",
+                          command=lambda w_=str(wav): abrir_arquivo(w_)).pack(side="left")
+            falt = ", ".join(str(x) for x in p_.get("faltou") or [])
+            ctk.CTkLabel(linha, text=f"{str(p_.get('texto', ''))[:110]}\nfaltou: {falt}",
+                         text_color=TXT, justify="left", anchor="w", wraplength=620,
+                         font=ctk.CTkFont(size=11)).pack(side="left", padx=8, fill="x")
+
+        bar = ctk.CTkFrame(jan, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=12)
+
+        def fechar():
+            try:
+                jan.grab_release()
+            except Exception:
+                pass
+            jan.destroy()
+
+        def palavra_esta_la():
+            fechar()
+            if palavra and palavra not in r.ignorar:
+                r.ignorar.append(palavra)
+            self._vsl_rodar(2, f"Continuando sem cobrar “{palavra}”. Só as frases que faltam "
+                               "(ou com outro problema) são regravadas...")
+
+        def aceitar():
+            fechar()
+            self._vsl_rodar(4, "Emendando as frases como estão...")
+
+        def refazer():
+            fechar()
+            r.rodada += 1
+            self._vsl_rodar(2, f"Regravando só as {len(probs)} frase(s) reprovadas, com "
+                               "tentativas novas. As que ficaram boas não são mexidas...")
+
+        # frases com tempo impossível na transcrição (ex.: 0.3 s para 25 sílabas):
+        # refazer não adianta; a saída é pular e manter o áudio original nelas
+        errados = []
+        try:
+            uni = {f"u_{x['a']}_{x['b']}": x for x in
+                   json.loads((work / "units.json").read_text("utf-8"))}
+        except Exception:
+            uni = {}
+        for p_ in probs:
+            x = uni.get(p_.get("u"))
+            if p_.get("tempo_errado") or (x and (x["end"] - x["start"]) > 0 and
+                                          int(x.get("syl_novo") or 0)
+                                          / (x["end"] - x["start"]) > 12):
+                errados.append(p_)
+
+        def pular():
+            fechar()
+            segs = {}
+            try:
+                txt = (work / "transcript.srt").read_text("utf-8").strip()
+                for blk in re.split(r"\n\s*\n", txt):
+                    L = blk.strip().split("\n")
+                    if len(L) >= 3 and L[0].strip().isdigit():
+                        segs[int(L[0])] = " ".join(L[2:]).strip()
+            except Exception:
+                pass
+            n = 0
+            for p_ in errados:
+                m = re.match(r"u_(\d+)_(\d+)$", str(p_.get("u")))
+                if not m:
+                    continue
+                for k in range(int(m.group(1)), int(m.group(2)) + 1):
+                    if k in segs:
+                        self.vsl_overrides[segs[k]] = segs[k]   # sem troca = áudio original
+                        n += 1
+            if not n:
+                messagebox.showerror(APP_NAME, "Não consegui achar essas frases na "
+                                     "transcrição.", parent=self)
+                return
+            self._vsl_analisar()
+            self.vsl_status.configure(
+                text=f"{len(errados)} frase(s) de tempo errado puladas (ficam com o áudio "
+                     "original — ouça esse ponto no final). Refazendo o plano; depois "
+                     "clique em “Gerar áudio novo”.", text_color=TXT_DIM)
+
+        def corrigir():
+            fechar()
+            r.retempo_units = [str(p_.get("u")) for p_ in errados]
+            self._vsl_rodar(5, f"Corrigindo o tempo de {len(errados)} frase(s): transcrevo de "
+                               "novo só aquele trecho e regravo. As frases boas não são "
+                               "mexidas...")
+
+        if errados:
+            ctk.CTkLabel(jan, text=f"{len(errados)} frase(s) estão com o tempo errado na "
+                         "transcrição (menos de 1 segundo para a frase inteira). Refazer não "
+                         "resolve. “Corrigir o tempo” acha o tempo certo e regrava; se a "
+                         "frase nem é falada ali, mantém o áudio original.",
+                         text_color=RED, wraplength=740, justify="left", anchor="w",
+                         font=ctk.CTkFont(size=12, weight="bold")
+                         ).pack(fill="x", padx=16, pady=(0, 4), before=bar)
+            ctk.CTkButton(bar, text=f"Corrigir o tempo ({len(errados)})",
+                          fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=INK,
+                          command=corrigir).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(bar, text="Pular essas", fg_color=GLASS_3, hover_color=BORDER,
+                          text_color=TXT, width=100,
+                          command=pular).pack(side="left", padx=(0, 8))
+        if len(errados) < len(probs):
+            ctk.CTkButton(bar, text=f"Refazer só essas ({len(probs) - len(errados)})",
+                          fg_color=GLASS_3 if errados else ACCENT,
+                          hover_color=BORDER if errados else ACCENT_HOVER,
+                          text_color=TXT if errados else INK,
+                          command=refazer).pack(side="left", padx=(0, 8))
+
+        if palavra:
+            ctk.CTkButton(bar, text=f"“{palavra}” está lá: continuar", fg_color=GLASS_3,
+                          hover_color=BORDER, text_color=TXT,
+                          command=palavra_esta_la).pack(side="left")
+        if not parada and not errados:
+            ctk.CTkButton(bar, text="Ouvi, está bom: terminar", fg_color=GLASS_3,
+                          hover_color=BORDER, text_color=TXT,
+                          command=aceitar).pack(side="left", padx=8)
+        ctk.CTkButton(bar, text="Fechar", fg_color=GLASS_3, hover_color=BORDER,
+                      text_color=TXT, width=90, command=fechar).pack(side="right")
+        ctk.CTkLabel(jan, text="Se a palavra NÃO está lá ou soa errada: feche, preencha "
+                     "“como se fala” na troca (do jeito que ela soa) e clique em Analisar "
+                     "de novo. O que já ficou bom é aproveitado.", text_color=TXT_DIM,
+                     wraplength=740, justify="left", anchor="w",
+                     font=ctk.CTkFont(size=11)).pack(fill="x", padx=16, pady=(0, 12))
+        # a janela não pode ficar escondida atrás do app: sem ela o usuário só vê
+        # a etapa em vermelho e não sabe que há uma decisão esperando
+        def _frente():
+            try:
+                jan.attributes("-topmost", True)
+                jan.lift()
+                jan.focus_force()
+                jan.after(600, lambda: jan.attributes("-topmost", False))
+            except Exception:
+                pass
+        jan.after(80, _frente)
+
     def _vsl_cancelar(self):
         if self.vsl_runner is not None:
             self.vsl_runner.cancelar()
@@ -15929,6 +16236,11 @@ class App(ctk.CTk):
 
     def _vsl_on_done(self, resultado, erro: str):
         fase = self.vsl_fase
+        r_ = self.vsl_runner
+        if r_ is not None and getattr(r_, "pular_textos", None):
+            for t in r_.pular_textos:
+                self.vsl_overrides[t] = t
+            r_.pular_textos = []
         try:
             self.vsl_bar.stop()
             self.vsl_bar.configure(mode="determinate")
@@ -15937,6 +16249,13 @@ class App(ctk.CTk):
         if erro == "cancelado":
             self.vsl_status.configure(text="Cancelado.", text_color=TXT_DIM)
             self._vsl_set_state(2 if fase == 3 else 0)
+            return
+        if erro == "problemas" and self.vsl_runner is not None:
+            self._vsl_set_state(2)
+            self.vsl_status.configure(
+                text="A conferência reprovou algumas frases. Ouça e decida na janela "
+                     "que abriu.", text_color=AMBER)
+            self.after(100, self._vsl_mostrar_problemas)
             return
         if erro:
             self.vsl_status.configure(text=f"Não deu: {erro}", text_color=RED)
@@ -15958,6 +16277,20 @@ class App(ctk.CTk):
                 # replanejamento rápido quando só as trocas mudam
                 self.vsl_analise = (self.vsl_src, self.cfg["vsl_lang"],
                                     bool(self.vsl_music.get()))
+                try:
+                    lst = [x for x in (self.cfg.get("vsl_pastas") or [])
+                           if x != str(self.vsl_work.parent)]
+                    self.cfg["vsl_pastas"] = ([str(self.vsl_work.parent)] + lst)[:10]
+                    save_cfg(self.cfg)
+                except Exception:
+                    pass
+                try:
+                    (self.vsl_work / "analise_app.json").write_text(json.dumps(
+                        {"fonte": self._vsl_marca_fonte(self.vsl_src),
+                         "lang": self.cfg["vsl_lang"],
+                         "music": bool(self.vsl_music.get())}), "utf-8")
+                except Exception:
+                    pass
         else:
             self.vsl_resultado.update(resultado or {})
             self._vsl_fill_result(self.vsl_resultado)

@@ -227,6 +227,113 @@ def cmd_refine(a):
     print("\nRode plan de novo — as janelas mudaram.")
 
 
+def cmd_retempo(a):
+    """Corrige o tempo de frases que o transcritor marcou errado.
+
+    Às vezes a frase sai com 0.3 s para 25 sílabas: linha repetida/inventada
+    pelo transcritor, ou tempos colapsados numa região. O refine não move um
+    segmento mais de 1.5 s (casamento errado costuma ser isso), então o tempo
+    ruim fica. Aqui: transcreve de novo SÓ a vizinhança (±8 s), casa as frases
+    daquela região com as palavras novas e:
+      - frase achada: novo início/fim (e as palavras da região no words_all);
+      - frase não achada: não é falada ali — grava em retempo.json como
+        "nao_falada", para manter o áudio original nela.
+    """
+    import difflib
+    alvo = [x.strip() for x in (a.units or "").split(",") if x.strip()]
+    segs = read_srt(wd(a.work, "transcript.srt"))
+    idx = {n: i for i, (n, _, _, _) in enumerate(segs)}
+    alvos = set()
+    for u in alvo:
+        m = re.match(r"u_(\d+)_(\d+)$", u)
+        if m:
+            for n in range(int(m.group(1)), int(m.group(2)) + 1):
+                if n in idx: alvos.add(idx[n])
+    if not alvos:
+        sys.exit("Nenhuma frase para corrigir.")
+    src = wd(a.work, "voice.wav")
+    if not os.path.exists(src): src = wd(a.work, "original.wav")
+    info = sf.info(src)
+    total = info.frames / info.samplerate
+    wall_p = wd(a.work, "words_all.json")
+    wall = [list(w) for w in load(a.work, "words_all.json")] if os.path.exists(wall_p) else []
+
+    # regiões: alvos próximos viram uma só
+    ordem = sorted(alvos)
+    grupos = [[ordem[0]]]
+    for i in ordem[1:]:
+        if segs[i][1] - segs[grupos[-1][-1]][2] < 10: grupos[-1].append(i)
+        else: grupos.append([i])
+
+    res = {}
+    for g in grupos:
+        lo = max(0.0, min(segs[i][1] for i in g) - 8.0)
+        hi = min(total, max(segs[i][2] for i in g) + 8.0)
+        print(f"  região {lo:.1f}s–{hi:.1f}s: transcrevendo de novo...", flush=True)
+        tmp = wd(a.work, "_retempo.wav")
+        x, sr = sf.read(src, start=int(lo*info.samplerate), stop=int(hi*info.samplerate))
+        sf.write(tmp, x, sr)
+        try:
+            loc = [(w, s + lo, e + lo) for w, s, e in _asr_words(tmp, a.lang)]
+        finally:
+            if os.path.exists(tmp): os.remove(tmp)
+        # frases da região: as que caem dentro da janela (os alvos sempre)
+        reg = sorted(set(g) | {i for i, (_, s, e, _) in enumerate(segs)
+                               if s >= lo + 0.5 and e <= hi - 0.5})
+        W = []; WIDX = []
+        for k, (w, _, _) in enumerate(loc):
+            for sub in _TOK(w):
+                W.append(_AW(sub)); WIDX.append(k)
+        flat = []; S = []
+        for i in reg:
+            for w in _TOK(segs[i][3]):
+                flat.append(_AW(w)); S.append(i)
+        hit = {}
+        for blk in difflib.SequenceMatcher(None, flat, W, autojunk=False).get_matching_blocks():
+            for k in range(blk.size):
+                hit.setdefault(S[blk.a+k], []).append(loc[WIDX[blk.b+k]])
+        for i in reg:
+            n_tok = max(1, len(_TOK(segs[i][3])))
+            ws = hit.get(i, [])
+            ok = len(ws) >= max(2, 0.6 * n_tok)
+            if ok:
+                ns, ne = ws[0][1], max(w[2] for w in ws)
+                ok = ne - ns >= 0.08 * n_tok      # tempo plausível para a frase
+            if ok and i in alvos:
+                # só as frases pedidas mudam: as vizinhas já têm áudio gerado
+                # para o tempo que tinham
+                n, st, en, t = segs[i]
+                segs[i] = [n, ns, ne, t]
+                res[f"seg_{n}"] = "corrigida"
+                print(f"    frase {n}: {st:.2f}–{en:.2f}s -> {ns:.2f}–{ne:.2f}s", flush=True)
+            elif i in alvos:
+                res[f"seg_{segs[i][0]}"] = "nao_falada"
+                res.setdefault("_textos", []).append(segs[i][3])
+                print(f"    frase {segs[i][0]}: não é falada aqui (manter o áudio original)",
+                      flush=True)
+        # palavras da região (miolo, longe das bordas cortadas) no words_all
+        if wall:
+            c0, c1 = lo + 1.0, hi - 1.0
+            meio = lambda w: (w[1] + w[2]) / 2
+            fora = [w for w in wall if not (c0 <= meio(w) <= c1)]
+            dentro = [list(w) for w in loc if c0 <= meio(w) <= c1]
+            wall = sorted(fora + dentro, key=lambda w: w[1])
+    # ordem e sobreposição: frase não pode começar antes da anterior acabar
+    for i in range(1, len(segs)):
+        if segs[i][1] < segs[i-1][2]:
+            if i in alvos or (i-1) in alvos:
+                mid = (segs[i-1][2] + segs[i][1]) / 2
+                segs[i-1][2] = max(segs[i-1][1] + 0.05, mid)
+                segs[i][1] = min(segs[i][2] - 0.05, mid)
+    write_srt(wd(a.work, "transcript.srt"), [(s, e, t) for _, s, e, t in segs])
+    if wall:
+        save(a.work, "words_all.json", wall)
+    save(a.work, "retempo.json", res)
+    nf = sum(1 for v in res.values() if v == "nao_falada")
+    nc = sum(1 for v in res.values() if v == "corrigida")
+    print(f"OK {nc} corrigida(s), {nf} não falada(s)")
+
+
 # ---------------------------------------------------------------- preflight
 
 def _mono(work):
@@ -1086,7 +1193,23 @@ def _parecido(a, b, lim=0.75):
     """Mesma palavra com grafia de ouvido ("lotomax"/"lottomax", "puede"/"puedo")."""
     import difflib
     if len(a) < 3 or len(b) < 3: return a == b
+    # mesmo SOM com letras diferentes: a marca nova é palavra inventada e o
+    # transcritor escreve pelo som ("Jell" -> "gel", "Phlex" -> "flex"). Por
+    # letra, "jell"/"gel" dá 0.57 e toda frase com a marca era reprovada e
+    # refeita 4 vezes — horas de geração por um áudio que estava certo.
+    if _som(a) == _som(b): return True
     return difflib.SequenceMatcher(None, a, b).ratio() >= lim
+
+def _som(w):
+    """Chave fonética simples (inglês): letras que soam igual viram a mesma."""
+    w = re.sub(r"[^a-z]", "", w.lower())
+    for x, y in (("ph", "f"), ("ck", "k"), ("qu", "kw"), ("x", "ks"), ("wr", "r"),
+                 ("kn", "n")):
+        w = w.replace(x, y)
+    w = re.sub(r"c(?=[eiy])", "s", w)
+    w = re.sub(r"g(?=[eiy])", "j", w)
+    w = w.replace("c", "k").replace("z", "s")
+    return re.sub(r"(.)\1+", r"\1", w)
 
 def _fim_cortado(path):
     """Gen que termina com a palavra AINDA SOANDO no fim do arquivo: o F5 recebeu
@@ -1559,19 +1682,62 @@ def cmd_generate(a):
         if not os.path.exists(p): return False
         t = p + ".txt"
         if not os.path.exists(t): return True   # gerado antes deste controle
-        return open(t, encoding="utf-8").read() == u["spoken"]
+        if open(t, encoding="utf-8").read() != u["spoken"]:
+            return False
+        # Ficou com palavra faltando na rodada anterior: antes isso contava
+        # como pronta e a rodada seguinte apagava o generate_problemas.json,
+        # liberando o splice com a fala comida em silêncio.
+        fp = p + ".faltou.json"
+        if os.path.exists(fp):
+            # confere de novo com a regra ATUAL (o que o transcritor ouviu fica
+            # salvo ao lado): uma correção na conferência aproveita o áudio já
+            # gerado em vez de regravar tudo
+            try:
+                antes = json.load(open(fp))
+                marcas = [w for w in antes if str(w).startswith("(")]
+                gw = json.load(open(p + ".words.json"))
+                miss = _missing(u.get("spoken") or u["text"], " ".join(w[0] for w in gw))
+                resto = [w for w in marcas + miss if str(w).lower() not in ignorar]
+            except Exception:
+                return False
+            if not resto:
+                os.remove(fp)
+            return not resto
+        return True
 
+    # Palavras que o usuário OUVIU no áudio e o transcritor de conferência
+    # escreve diferente (marca nova: "Jell" sai "gel"/"jail"). Não contam
+    # como faltando.
+    ignorar = {w.strip().lower() for w in (getattr(a, "ignorar", "") or "").split(",")
+               if w.strip()}
     todo = [u for u in units if not _fresco(u)]
+    if os.path.exists(wd(a.work, "generate_parada.json")):
+        os.remove(wd(a.work, "generate_parada.json"))
     eng = backends.tts_backend()
     print(f"motor de voz: {eng}")
     print(f"gerando {len(todo)} de {len(units)} unidades "
           f"(~{len(todo)*35/60:.0f} min)...")
     falhas = 0; imperfeitas = []
     tries = max(1, getattr(a, "tries", 3))
+    # rodada > 0 = o usuário pediu para refazer frases ruins: sementes novas,
+    # senão o modelo devolveria exatamente o mesmo áudio
+    rodada = int(getattr(a, "rodada", 0) or 0)
     for i, u in enumerate(todo, 1):
         ref, rtext, rdur = refs.get(u["speaker"], refs["principal"])
         out = wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav")
         tmp = out + ".try.wav"
+        # frase que já saiu ruim antes: sementes novas a cada rodada, mesmo com
+        # o app reaberto (rodada volta a 0) — com as mesmas sementes o modelo
+        # devolveria exatamente o mesmo áudio ruim
+        voltas = 0
+        try:
+            voltas = int(open(out + ".rodada").read())
+        except Exception:
+            pass
+        if os.path.exists(out + ".faltou.json"):
+            voltas += 1
+            open(out + ".rodada", "w").write(str(voltas))
+        rodada_u = rodada + voltas
         # O modelo às vezes engole uma palavra — quase sempre a primeira da
         # unidade, ou um número. Conferir aqui, e não só no verify do fim,
         # evita descobrir isso depois de horas de geração e splice.
@@ -1583,6 +1749,20 @@ def cmd_generate(a):
         # candidatos LIMPOS disputam por nota objetiva: 70% identidade de voz
         # contra o locutor original DAQUELE ponto + 30% encaixe de duração.
         # Custa N vezes o tempo de geração; não muda nada quando --best 1.
+        # Tempo impossível: o transcritor às vezes dá 0.3 s para uma frase de
+        # 25 sílabas (linha repetida/alucinada ou tempos colapsados). Nenhuma
+        # voz cabe; gerar só produz um pedacinho de 0.6 s e gasta 4 tentativas.
+        # Acusa logo, sem gerar, para o usuário pular a frase.
+        _dur = u["end"] - u["start"]
+        _syl = int(u.get("syl_novo") or 0)
+        if _dur > 0 and _syl / _dur > 12:
+            imperfeitas.append({"u": f"u_{u['a']}_{u['b']}", "texto": u["text"],
+                                "faltou": [f"(tempo errado na transcrição: {_dur:.1f}s "
+                                           f"para {_syl} sílabas)"],
+                                "tempo_errado": True})
+            print(f"  [{i}/{len(todo)}] u_{u['a']}_{u['b']} {u['speaker'][:4]} "
+                  f"TEMPO ERRADO ({_dur:.1f}s para {_syl} sílabas) — não gerada", flush=True)
+            continue
         best = None
         clean = []          # candidatos sem palavra faltando: (score, t, path, gw)
         alvo_emb = eus.get((u["a"], u["b"]))
@@ -1603,7 +1783,7 @@ def cmd_generate(a):
                                  base*slack)) if t else base
             try:
                 backends.synth(u["spoken"], ref, rtext, rdur + want,
-                               tmp, seed=1 + t*17, steps=32, venv_py=VENV_PY)
+                               tmp, seed=1 + t*17 + 7919*rodada_u, steps=32, venv_py=VENV_PY)
             except Exception as e:
                 stat = "FALHOU"; falhas += 1; print(f"     {e}"); best = None; break
             # Com a referência acolchoada o F5 abre em silêncio digital — não
@@ -1618,7 +1798,8 @@ def cmd_generate(a):
             # tomava o nome por palavra sobrando e o CORTAVA do áudio
             falado = u.get("spoken") or u["text"]
             gw = _trim_extras(tmp, gw, falado, getattr(a, "lang", "en"))
-            miss = _missing(falado, " ".join(w for w, _, _ in gw))
+            miss = [w for w in _missing(falado, " ".join(w for w, _, _ in gw))
+                    if str(w).lower() not in ignorar]
             if gw and _inicio_fraco(tmp):
                 miss = miss + ["(início murmurado)"]
             if gw and _fim_cortado(tmp):
@@ -1652,6 +1833,11 @@ def cmd_generate(a):
         # texto (ver _fresco). Só quando o arquivo foi realmente escrito.
         if os.path.exists(out):
             open(out + ".txt", "w", encoding="utf-8").write(u["spoken"])
+            fp = out + ".faltou.json"
+            if best is not None and best[1]:
+                json.dump(best[1], open(fp, "w"))
+            elif os.path.exists(fp):
+                os.remove(fp)
         if best is None: stat = "FALHOU"
         elif not best[1]: stat = "ok" if best[0] == 0 else f"ok (seed {best[0]+1}ª)"
         else:
@@ -1659,6 +1845,24 @@ def cmd_generate(a):
             imperfeitas.append({"u": f"u_{u['a']}_{u['b']}", "faltou": best[1],
                                 "texto": u["text"]})
         print(f"  [{i}/{len(todo)}] u_{u['a']}_{u['b']} {u['speaker'][:4]} {stat}", flush=True)
+        # Parar cedo: cada frase imperfeita gasta TODAS as tentativas, então
+        # um problema que se repete (quase sempre a palavra nova que o
+        # transcritor escreve diferente) custava horas e só aparecia no fim.
+        # Se as primeiras frases falham pela mesma palavra, para e pergunta.
+        pc = int(getattr(a, "parar_cedo", 0) or 0)
+        if pc and i >= pc and i < len(todo) and len(imperfeitas) >= 0.8 * i:
+            cont = {}
+            for im in imperfeitas:
+                for w in {str(x).lower() for x in im["faltou"] if not str(x).startswith("(")}:
+                    cont[w] = cont.get(w, 0) + 1
+            if cont:
+                w, n = max(cont.items(), key=lambda x: x[1])
+                if n >= 0.8 * len(imperfeitas):
+                    save(a.work, "generate_parada.json",
+                         {"palavra": w, "feitas": i, "total": len(todo)})
+                    print(f"  PARADA CEDO: “{w}” faltou em {n} das {i} primeiras "
+                          "frases. Ouça e diga se a palavra está lá.")
+                    break
 
     gp = wd(a.work, "generate_problemas.json")
     if not imperfeitas and os.path.exists(gp):
@@ -2308,9 +2512,19 @@ def main():
     q.add_argument("--best", type=int, default=2,
                    help="candidatos limpos que disputam por nota de voz/ritmo")
     q.add_argument("--lang", default="en")
+    q.add_argument("--ignorar", default="",
+                   help="palavras (vírgula) que a conferência não deve dar como "
+                        "faltando: o usuário ouviu e elas estão no áudio")
+    q.add_argument("--rodada", type=int, default=0,
+                   help="muda as sementes ao refazer frases reprovadas")
+    q.add_argument("--parar-cedo", type=int, default=0,
+                   help="depois de N frases, para se quase todas falharam pela "
+                        "mesma palavra (0 = nunca)")
     q = add("splice", cmd_splice); q.add_argument("--lang", default="en")
     q = add("verify", cmd_verify); q.add_argument("--lang", default="en")
     add("srt", cmd_srt)
+    q = add("retempo", cmd_retempo); q.add_argument("--units", required=True)
+    q.add_argument("--lang", default="en")
     a = p.parse_args()
     a.fn(a)
 
