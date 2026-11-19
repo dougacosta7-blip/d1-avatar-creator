@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.8.4"
+APP_VERSION = "6.8.5"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -5851,10 +5851,22 @@ class PotesJanela(ctk.CTkToplevel):
     def _msg(self, texto, cor=None):
         self.status.configure(text=texto, text_color=cor or TXT_DIM)
 
+    def _pasta_ok(self):
+        """A pasta do projeto ainda está onde o app a procura? Movida ou
+        apagada com a janela aberta, os botões respondiam "Ache e confirme as
+        cenas primeiro": as cenas existiam, só não nesse lugar."""
+        if self.proj.is_dir():
+            return True
+        self._msg(f"Não achei a pasta do projeto “{self.proj.name}” em {self.proj.parent}. "
+                  "Ela foi movida ou apagada: ponha de volta nesse lugar, com o mesmo nome.", RED)
+        return False
+
     def _em_fundo(self, tarefa, fim=None, rotulo=""):
         """Roda `tarefa()` numa thread; `fim(resultado)` volta na interface."""
         if self.ocupado:
             self._msg("Espere a etapa atual terminar.", AMBER)
+            return
+        if not self._pasta_ok():
             return
         self.ocupado = True
         self._msg(rotulo)
@@ -6130,6 +6142,8 @@ class PotesJanela(ctk.CTkToplevel):
         manuais continuam na tela para corrigir o que ficar de fora."""
         if self.ocupado:
             self._msg("Espere a etapa atual terminar.", AMBER)
+            return
+        if not self._pasta_ok():
             return
         if not self._precisa_hf():
             return
@@ -6536,6 +6550,8 @@ class PotesJanela(ctk.CTkToplevel):
                                                        self._marcar(pid, var, c)))
 
     def _marcar(self, pid, var, cel):
+        if not self._pasta_ok():
+            return
         P = self._ler("planos.json")
         for p in P["planos"]:
             if p["id"] == pid:
@@ -6547,6 +6563,8 @@ class PotesJanela(ctk.CTkToplevel):
                                        f"{sum(p['t1'] - p['t0'] for p in marc):.0f} s com pote")
 
     def _confirmar_cenas(self):
+        if not self._pasta_ok():
+            return
         if not (self.proj / "planos.json").exists():
             self._msg("Ache as cenas primeiro (passo 2).", RED)
             return
@@ -6992,6 +7010,8 @@ class PotesJanela(ctk.CTkToplevel):
 
     # -- 6. legendas e montagem -----------------------------------------------
     def _analisar_legendas(self):
+        if not self._pasta_ok():
+            return
         if not (self.proj / "planos.json").exists():
             self._msg("Ache e confirme as cenas primeiro.", RED)
             return
@@ -7074,6 +7094,8 @@ class PotesJanela(ctk.CTkToplevel):
                        "Atualizando a prévia...")
 
     def _montar(self):
+        if not self._pasta_ok():
+            return
         P = self._ler("planos.json")
         if not P:
             self._msg("Ache e confirme as cenas primeiro.", RED)
