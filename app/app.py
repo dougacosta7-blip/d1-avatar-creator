@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.8.0"
+APP_VERSION = "6.8.1"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -5712,6 +5712,7 @@ class PotesJanela(ctk.CTkToplevel):
                   larg=720).pack(side="left", padx=12)
         self.auto_info = self._txt(c, "", larg=980)
         self.auto_info.pack(anchor="w", padx=14, pady=(0, 10))
+        self._auto_passos, self._auto_vivo = [], False      # [texto, início, duração ou None]
         if self.estado.get("auto_relatorio"):
             self.auto_info.configure(text=self.estado["auto_relatorio"])
 
@@ -6139,12 +6140,61 @@ class PotesJanela(ctk.CTkToplevel):
         self.estado["descricao"] = self.desc.get().strip()
         self._salvar()
         self.auto_btn.configure(state="disabled", text="Automático rodando...")
+        self._auto_passos, self._auto_vivo = [], True
         self._em_fundo(lambda: self._auto_rodar(int(teto)), self._auto_fim,
                        "Modo automático: começando...")
+        self.after(1000, self._auto_tique)
 
     def _auto_etapa(self, txt):
-        self.after(0, lambda: self.auto_info.configure(text="Automático: " + txt, text_color=TXT))
+        """Começa uma etapa do automático. A anterior fecha com o tempo que
+        levou e CONTINUA na tela até o fim, uma linha por etapa."""
+        agora = time.time()
+        ps = self._auto_passos
+        if ps and ps[-1][2] is None:
+            ps[-1][2] = agora - ps[-1][1]
+        ps.append([txt, agora, None])
+        self.after(0, self._auto_mostrar)
         self._prog(0.0, txt)
+
+    def _auto_fechar_passos(self):
+        ps = self._auto_passos
+        if ps and ps[-1][2] is None:
+            ps[-1][2] = time.time() - ps[-1][1]
+        return [(t, float(d or 0.0)) for t, _t0, d in ps]
+
+    @staticmethod
+    def _auto_linhas_passos(passos, parou=False):
+        """Uma linha por etapa: feita (com o tempo) ou em curso (tempo correndo)."""
+        agora, out = time.time(), []
+        for i, (txt, t0, d) in enumerate(passos):
+            if d is None:
+                out.append(f"•  {txt}…  {fmt_dur(agora - t0)}")
+            elif parou and i == len(passos) - 1:
+                out.append(f"✗  {txt}  ·  {fmt_dur(d)}  (parou aqui)")
+            else:
+                out.append(f"✓  {txt}  ·  {fmt_dur(d)}")
+        return out
+
+    def _auto_mostrar(self):
+        ps = list(self._auto_passos)
+        if not ps or not self._auto_vivo:
+            return
+        agora = time.time()
+        total = sum((agora - t0) if d is None else d for _t, t0, d in ps)
+        self.auto_info.configure(
+            text="Automático rodando:\n" + "\n".join(self._auto_linhas_passos(ps))
+                 + f"\nTempo até agora: {fmt_dur(total)}", text_color=TXT)
+
+    def _auto_tique(self):
+        """Uma vez por segundo, enquanto o automático roda: o tempo da etapa em
+        curso anda na tela."""
+        if not self._auto_vivo or not self.ocupado:
+            return
+        try:
+            self._auto_mostrar()
+            self.after(1000, self._auto_tique)
+        except Exception:
+            pass                                            # a janela foi fechada
 
     def _auto_rodar(self, teto):
         ini, rel, erro = time.time(), [], ""
@@ -6323,8 +6373,8 @@ class PotesJanela(ctk.CTkToplevel):
                 rel.append(f"créditos gastos: {saldo0 - hf.saldo():.0f}")
         except Exception:
             pass
-        rel.append(f"tempo: {fmt_dur(time.time() - ini)}")
-        return {"erro": erro, "rel": rel}
+        return {"erro": erro, "rel": rel, "passos": self._auto_fechar_passos(),
+                "total": time.time() - ini}
 
     def _auto_fim(self, r):
         self.auto_btn.configure(state="normal", text="Fazer tudo automático")
@@ -6332,16 +6382,22 @@ class PotesJanela(ctk.CTkToplevel):
         self._desenhar_cenas()
         self._desenhar_imagens()
         self._desenhar_videos()
+        self._auto_vivo = False
         linhas = list(r.get("rel") or [])
         if r.get("erro"):
             linhas.insert(0, "PAROU: " + r["erro"])
-        texto = "Automático — " + " · ".join(linhas)
+        # o tempo de cada etapa fica na tela até o fim; por último, o total
+        passos = self._auto_linhas_passos([(t, 0.0, d) for t, d in (r.get("passos") or [])],
+                                          parou=bool(r.get("erro")))
+        tempos = (["Tempo de cada etapa:"] + passos) if passos else []
+        tempos.append(f"Tempo total: {fmt_dur(r.get('total') or 0)}")
+        texto = "Automático — " + " · ".join(linhas) + "\n\n" + "\n".join(tempos)
         self.estado["auto_relatorio"] = texto
         self._salvar()
         self.auto_info.configure(text=texto, text_color=RED if r.get("erro") else GREEN)
         try:
             (self.outdir / f"{Path(self.video).stem} - relatório do automático.txt").write_text(
-                "\n".join(linhas) + "\n", encoding="utf-8")
+                "\n".join(linhas + [""] + tempos) + "\n", encoding="utf-8")
         except Exception:
             pass
         if r.get("erro"):
@@ -10394,6 +10450,11 @@ class App(ctk.CTk):
                               font=ctk.CTkFont(size=11))
             lb.pack(side="left")
             self.vsl_steps[chave] = (ic, lb)
+        self._vsl_t0, self._vsl_dur = {}, {}
+        self._vsl_fim_total, self._vsl_tique_id = False, None
+        self.vsl_tempo_total = ctk.CTkLabel(card, text="", text_color=TXT_DIM, anchor="w",
+                                            font=ctk.CTkFont(size=11, weight="bold"))
+        self.vsl_tempo_total.pack(anchor="w", padx=14, pady=(2, 0))
         self.vsl_bar = ctk.CTkProgressBar(card, height=6, corner_radius=3,
                                           fg_color=GLASS_3, progress_color=ACCENT)
         self.vsl_bar.set(0)
@@ -16683,12 +16744,98 @@ class App(ctk.CTk):
             self.vsl_result_card.pack(fill="x", pady=4)
         self.after(20, self._ajustar_rolagem_suave)
 
-    def _vsl_reset_steps(self):
-        self._vsl_t0, self._vsl_dur = {}, {}
+    # -- quanto cada etapa levou: fica na tela até o fim, e no fim vem o total --
+    def _vsl_tempos_arq(self):
+        w = getattr(self, "vsl_work", None)
+        return (Path(w) / "tempos_etapas.json") if w else None
+
+    def _vsl_tempos_ler(self) -> dict:
+        """Tempos já gastos nesta pasta de trabalho (análise reaproveitada, app
+        reaberto, "Analisar de novo"): continuam valendo."""
+        try:
+            d = json.loads(self._vsl_tempos_arq().read_text("utf-8"))
+            validas = dict(VSL_ETAPAS)
+            return {k: float(v) for k, v in d.items() if k in validas and float(v) >= 0}
+        except Exception:
+            return {}
+
+    def _vsl_tempos_salvar(self):
+        arq = self._vsl_tempos_arq()
+        try:
+            if arq is not None and arq.parent.is_dir():
+                arq.write_text(json.dumps({k: round(v, 1) for k, v in self._vsl_dur.items()}),
+                               "utf-8")
+        except Exception:
+            pass
+
+    def _vsl_levou(self, chave: str) -> float:
+        t = self._vsl_dur.get(chave, 0.0)
+        if chave in self._vsl_t0:
+            t += time.time() - self._vsl_t0[chave]
+        return t
+
+    def _vsl_tempo_txt(self, chave: str, rodando: bool = False) -> str:
+        if chave not in self._vsl_dur and chave not in self._vsl_t0:
+            return ""                                   # a etapa não rodou
+        t = self._vsl_levou(chave)
+        if t < 1:
+            return "" if rodando else "  ·  menos de 1 s"
+        return ("  " if rodando else "  ·  ") + fmt_dur(t)
+
+    def _vsl_total_mostrar(self):
+        total = sum(self._vsl_levou(k) for k in set(self._vsl_dur) | set(self._vsl_t0))
+        try:
+            if total < 1:
+                self.vsl_tempo_total.configure(text="")
+            elif self._vsl_fim_total:
+                self.vsl_tempo_total.configure(text=f"Tempo total: {fmt_dur(total)}",
+                                               text_color=GREEN)
+            else:
+                self.vsl_tempo_total.configure(text=f"Tempo até agora: {fmt_dur(total)}",
+                                               text_color=TXT_DIM)
+        except Exception:
+            pass
+
+    def _vsl_tique(self):
+        """Uma vez por segundo enquanto alguma etapa roda: o tempo dela anda."""
+        self._vsl_tique_id = None
+        if not self._vsl_t0:
+            return
+        nomes = dict(VSL_ETAPAS)
+        for chave in list(self._vsl_t0):
+            _ic, lb = self.vsl_steps.get(chave, (None, None))
+            if lb is not None:
+                lb.configure(text=nomes[chave] + "…" + self._vsl_tempo_txt(chave, True))
+        self._vsl_total_mostrar()
+        self._vsl_tique_id = self.after(1000, self._vsl_tique)
+
+    def _vsl_fechar_tempos(self, fim: bool = False):
+        """Fecha a conta das etapas que ainda estavam correndo (erro,
+        cancelamento) e, com `fim`, troca "até agora" por "Tempo total"."""
+        if not hasattr(self, "_vsl_t0"):
+            return
+        nomes = dict(VSL_ETAPAS)
+        for chave in list(self._vsl_t0):
+            self._vsl_dur[chave] = (self._vsl_dur.get(chave, 0.0)
+                                    + time.time() - self._vsl_t0.pop(chave))
+            _ic, lb = self.vsl_steps.get(chave, (None, None))
+            if lb is not None:
+                lb.configure(text=nomes[chave] + self._vsl_tempo_txt(chave))
+        self._vsl_tempos_salvar()
+        self._vsl_fim_total = fim
+        self._vsl_total_mostrar()
+
+    def _vsl_reset_steps(self, manter: bool = False):
+        """`manter`: a pasta de trabalho é a mesma (só o plano muda): os tempos
+        que as etapas já levaram continuam na tela."""
+        self._vsl_t0 = {}
+        self._vsl_dur = self._vsl_tempos_ler() if manter else {}
+        self._vsl_fim_total = False
         nomes = dict(VSL_ETAPAS)
         for chave, (ic, lb) in self.vsl_steps.items():
             ic.configure(image=icon("loader", 13, OFF))
-            lb.configure(text=nomes.get(chave, ""), text_color=OFF)
+            lb.configure(text=nomes.get(chave, "") + self._vsl_tempo_txt(chave), text_color=OFF)
+        self._vsl_total_mostrar()
         self.vsl_bar.configure(mode="determinate")
         self.vsl_bar.set(0)
 
@@ -16719,16 +16866,21 @@ class App(ctk.CTk):
         # os tempos somam)
         if not hasattr(self, "_vsl_t0"):
             self._vsl_t0, self._vsl_dur = {}, {}
+            self._vsl_fim_total, self._vsl_tique_id = False, None
         if estado == "run":
             self._vsl_t0[chave] = time.time()
+            self._vsl_fim_total = False
+            if self._vsl_tique_id is None:
+                self._vsl_tique_id = self.after(1000, self._vsl_tique)
         elif chave in self._vsl_t0:
             self._vsl_dur[chave] = (self._vsl_dur.get(chave, 0.0)
                                     + time.time() - self._vsl_t0.pop(chave))
-        levou = self._vsl_dur.get(chave, 0.0)
-        tempo = f"  ·  {fmt_dur(levou)}" if levou >= 1 else ""
+            self._vsl_tempos_salvar()
+        tempo = self._vsl_tempo_txt(chave)
+        self._vsl_total_mostrar()
         if estado == "run":
             ic.configure(image=icon("loader", 13, CYAN))
-            lb.configure(text=nome + "…", text_color=TXT)
+            lb.configure(text=nome + "…" + self._vsl_tempo_txt(chave, True), text_color=TXT)
             self.vsl_status.configure(text=nome + "…", text_color=TXT_DIM)
             if chave in ("separar", "transcrever", "gerar"):
                 self.vsl_bar.configure(mode="indeterminate")
@@ -16738,7 +16890,7 @@ class App(ctk.CTk):
             lb.configure(text=nome + tempo, text_color=TXT_DIM)
         elif estado == "skip":
             ic.configure(image=icon("check", 13, OFF))
-            lb.configure(text=f"{nome} · {detalhe}" if detalhe else nome,
+            lb.configure(text=(f"{nome} · {detalhe}" if detalhe else nome) + tempo,
                          text_color=OFF)
         elif estado == "fail":
             ic.configure(image=icon("warn", 13, RED))
@@ -16820,7 +16972,7 @@ class App(ctk.CTk):
                                  / f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
             self.vsl_overrides = {}
             self.vsl_variantes = []
-        self._vsl_reset_steps()
+        self._vsl_reset_steps(manter=rapido)
         self._vsl_log_clear()
         self.vsl_resultado = {}
         self.vsl_runner = self._vsl_novo_runner()
@@ -17119,6 +17271,7 @@ class App(ctk.CTk):
             self.vsl_bar.configure(mode="determinate")
         except Exception:
             pass
+        self._vsl_fechar_tempos(fim=not erro and fase != 1)
         if erro == "cancelado":
             self.vsl_status.configure(text="Cancelado.", text_color=TXT_DIM)
             self._vsl_set_state(2 if fase == 3 else 0)
@@ -17304,7 +17457,7 @@ class App(ctk.CTk):
                           + ("" if om == 1 else "" if not om else "s") + " apontada")
         total = sum(getattr(self, "_vsl_dur", {}).values())
         if total >= 1:
-            linhas.append(f"tempo das etapas desta rodada: {fmt_dur(total)}")
+            linhas.append(f"tempo total das etapas: {fmt_dur(total)}")
         arquivos = r.get("arquivos", {})
         extras = [Path(p).name for k, p in arquivos.items() if k != "saida.wav"]
         if extras:
