@@ -149,6 +149,20 @@ class _TorchWhisper:
             torch.backends.cuda.enable_mem_efficient_sdp(False)
         self._whisper = whisper
         self.model = whisper.load_model("large-v3", device="cuda")
+        # Os pesos carregam em 32 bits (5.9 GB, pico de 8.8 GB transcrevendo) e
+        # o whisper só converte a ENTRADA para 16 bits. Somado ao motor de voz
+        # e ao que mais usa a placa, estourava os 16 GB: a placa passava a usar
+        # memória compartilhada e cada frase levava minutos em vez de segundos
+        # (VSL de 22 frases: 40 min). Em 16 bits ficam 3.0 GB (pico 3.6 GB),
+        # com texto e tempos idênticos, medido. O LayerNorm fica em 32 bits
+        # porque o whisper o alimenta com float32.
+        try:
+            self.model.half()
+            for sub in self.model.modules():
+                if isinstance(sub, torch.nn.LayerNorm):
+                    sub.float()
+        except Exception:
+            pass
         self._cpu = None
 
     def transcribe(self, audio, language=None, beam_size=5, word_timestamps=False,

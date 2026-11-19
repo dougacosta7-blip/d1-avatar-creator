@@ -151,6 +151,15 @@ def cmd_transcribe(a):
 
 # ---------------------------------------------------------------- refine
 
+def _tempos_antigos(work):
+    """True quando o words_all veio só do transcritor e o alinhador existe."""
+    if not fa_disponivel(): return False
+    try:
+        return int(load(work, "tempos.json").get("fa", 0)) != FA_VERSAO
+    except Exception:
+        return True
+
+
 def cmd_refine(a):
     """Reajusta o início/fim de cada segmento pelos tempos de PALAVRA.
 
@@ -164,11 +173,19 @@ def cmd_refine(a):
     segs = read_srt(wd(a.work, "transcript.srt"))
     src = wd(a.work, "voice.wav")
     if not os.path.exists(src): src = wd(a.work, "original.wav")
-    print(f"tempos por palavra em {os.path.basename(src)} (uma passada, demora)...")
-    words = _asr_words(src, a.lang)
+    if getattr(a, "realinhar", False) and os.path.exists(wd(a.work, "words_all.json")):
+        # análise antiga: as palavras já existem, só os tempos são refeitos
+        # pelo alinhador de precisão (segundos, não a passada inteira)
+        print(f"acertando os tempos por palavra com o alinhador de precisão...")
+        x, sr0 = sf.read(src, dtype="float32")
+        words = _alinhar(x, sr0, [tuple(w) for w in load(a.work, "words_all.json")])
+    else:
+        print(f"tempos por palavra em {os.path.basename(src)} (uma passada, demora)...")
+        words = _asr_words(src, a.lang)
     if not words:
         sys.exit("Não consegui tempos por palavra. transcript.srt fica como está.")
     save(a.work, "words_all.json", words)   # o splice usa para as bordas
+    save(a.work, "tempos.json", {"fa": FA_VERSAO if fa_disponivel() else 0})
     print(f"  {len(words)} palavras")
 
     import difflib
@@ -190,9 +207,15 @@ def cmd_refine(a):
     # As duas listas vêm do mesmo áudio e do mesmo modelo, então casam quase
     # inteiras; o que não casar simplesmente não move o segmento.
     hit = {}
-    for blk in difflib.SequenceMatcher(None, flat, W, autojunk=False).get_matching_blocks():
-        for k in range(blk.size):
-            hit.setdefault(S[blk.a+k], []).append(words[WIDX[blk.b+k]])
+    # Troca 1:1 também é a MESMA palavra (as duas passadas do transcritor
+    # escrevem diferente: "site." / "side."). Só com os blocos iguais, a última
+    # palavra da frase ficava sem par, o segmento terminava antes dela e a
+    # janela de corte deixava o "side." original de fora — no resultado saía
+    # "...back to the site. side." (regravada + original).
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, flat, W, autojunk=False).get_opcodes():
+        if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+            for k in range(i2 - i1):
+                hit.setdefault(S[i1+k], []).append(words[WIDX[j1+k]])
 
     moved = 0; big = 0; rej = 0
     out = []
@@ -289,9 +312,10 @@ def cmd_retempo(a):
             for w in _TOK(segs[i][3]):
                 flat.append(_AW(w)); S.append(i)
         hit = {}
-        for blk in difflib.SequenceMatcher(None, flat, W, autojunk=False).get_matching_blocks():
-            for k in range(blk.size):
-                hit.setdefault(S[blk.a+k], []).append(loc[WIDX[blk.b+k]])
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, flat, W, autojunk=False).get_opcodes():
+            if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+                for k in range(i2 - i1):
+                    hit.setdefault(S[i1+k], []).append(loc[WIDX[j1+k]])
         for i in reg:
             n_tok = max(1, len(_TOK(segs[i][3])))
             ws = hit.get(i, [])
@@ -746,6 +770,11 @@ def cmd_plan(a):
                  "palavras no meio. (gera words_all.json)")
     cfg = json.load(open(a.swaps, encoding="utf-8"))
     os.environ["VSL_TTS_LANG"] = getattr(a, "lang", "en")   # forma falada (_spoken)
+    # Análise feita antes do alinhador de precisão: os tempos por palavra estão
+    # adiantados (ver _alinhar). Acerta agora, uma vez, antes de planejar.
+    if _tempos_antigos(a.work):
+        import argparse as _ap
+        cmd_refine(_ap.Namespace(work=a.work, lang=getattr(a, "lang", "en"), realinhar=True))
     segs = read_srt(wd(a.work, "transcript.srt"))
     pre = load(a.work, "preflight.json")
 
@@ -802,9 +831,57 @@ def cmd_plan(a):
     base_dur = sum(e-s for _, s, e, t in segs if not re.search(r"[\d$%]", t))
     rate = base_syl/max(base_dur, 1e-9)
 
+    # Palavra do transcript que NÃO está no áudio daquele ponto. O transcritor
+    # às vezes repete/inventa nas bordas de segmento: "...your erections go
+    # quickly." | "erections come back..." onde a voz diz "erections" uma vez
+    # só. A janela da frase cobre apenas as palavras que casaram com o áudio
+    # (a partir de "come"); regravar o texto com o "erections" da frente
+    # deixava a palavra DUAS vezes no resultado (original + regravada). A
+    # conferência por ASR não acusa: o transcritor engole a repetição ao ouvir.
+    # Aqui: palavras das pontas de cada frase sem par no words_all saem do
+    # texto a regravar (e do original, para a conta de sílabas).
+    import difflib as _dl
+    _wall = load(a.work, "words_all.json")
+    _Wt = [_AW(sub) for w, _, _ in _wall for sub in _TOK(w)]
+    _flat = []; _dono = []
+    for i, (_, _, _, t) in enumerate(segs):
+        for j, pal in enumerate(t.split()):
+            for sub in _TOK(pal):
+                _flat.append(_AW(sub)); _dono.append((i, j))
+    # Só conta como "não está no áudio" o que o alinhamento marca como SOBRA
+    # pura do transcript (delete). Troca 1:1 é grafia diferente da mesma
+    # palavra entre as duas passadas ("site." / "side.") e fica.
+    _fant = set()
+    for tag, i1, i2, j1, j2 in _dl.SequenceMatcher(None, _flat, _Wt,
+                                                   autojunk=False).get_opcodes():
+        if tag == "delete":
+            for k in range(i1, i2): _fant.add(_dono[k])
+    def _sobras(i):
+        ws = segs[i][3].split()
+        lead = 0
+        while lead < len(ws) and _TOK(ws[lead]) and (i, lead) in _fant: lead += 1
+        trail = 0
+        while trail < len(ws) - lead and _TOK(ws[len(ws)-1-trail]) \
+                and (i, len(ws)-1-trail) in _fant: trail += 1
+        return lead, trail
+    aparadas = []
+
     out = []; warn = []
     for s0, e0 in merged:
-        txt = " ".join(new[k][3] for k in range(s0, e0+1))
+        partes = [new[k][3] for k in range(s0, e0+1)]
+        origs = [segs[k][3] for k in range(s0, e0+1)]
+        l0 = _sobras(s0)[0]; t1 = _sobras(e0)[1]
+        if 0 < l0 <= 3:
+            ow, nw = origs[0].split(), partes[0].split()
+            if nw[:l0] == ow[:l0] and len(nw) - l0 >= 2:
+                aparadas.append((new[s0][0], "começo", " ".join(nw[:l0])))
+                partes[0] = " ".join(nw[l0:]); origs[0] = " ".join(ow[l0:])
+        if 0 < t1 <= 3:
+            ow, nw = origs[-1].split(), partes[-1].split()
+            if nw[-t1:] == ow[-t1:] and len(nw) - t1 >= 2:
+                aparadas.append((new[e0][0], "fim", " ".join(nw[-t1:])))
+                partes[-1] = " ".join(nw[:-t1]); origs[-1] = " ".join(ow[:-t1])
+        txt = " ".join(partes)
         st, en = new[s0][1], new[e0][2]
         spoken = _spoken(txt, cfg)
         r = _syllables(spoken)/max(en-st, 1e-9)
@@ -818,10 +895,11 @@ def cmd_plan(a):
         # ("Will the drops be available tomorrow?" cresceu zero sílaba e
         # aparecia como 226%), e o aviso vira ruído que a gente aprende a
         # ignorar — que é justamente quando ele deixa de servir.
-        osyl = _syllables(_spoken(" ".join(segs[k][3] for k in range(s0, e0+1)), cfg))
+        osyl = _syllables(_spoken(" ".join(origs), cfg))
         nsyl = _syllables(spoken)
         u = {"a": new[s0][0], "b": new[e0][0], "start": st, "end": en,
              "text": txt, "spoken": spoken, "speaker": voz,
+             "orig": " ".join(origs),
              # rate = 0 quando o contador de sílabas não reconhece o alfabeto
              # (cirílico, por exemplo): sem referência, assume ritmo normal
              "rate": round(r/rate*100) if rate > 0 else 100,
@@ -837,6 +915,9 @@ def cmd_plan(a):
         out.append(u)
         if nsyl - osyl >= 2 and u["growth"] > 112: warn.append(u)
 
+    for n_, onde, pal in aparadas:
+        print(f"  frase {n_}: “{pal}” saiu do {onde} do texto a regravar "
+              "(o transcritor escreveu, mas não está no áudio daquele ponto)")
     save(a.work, "units.json", out)
     with open(wd(a.work, "script_final.txt"), "w", encoding="utf-8") as f:
         for _, _, _, t in new: f.write(t+"\n")
@@ -1137,7 +1218,167 @@ def _strip_lead(x, sr):
     return x, 0
 
 
+_FA = None          # (modelo, dicionário, taxa, dispositivo) ou False se indisponível
+FA_VERSAO = 2       # muda quando a base de tempo muda (invalida tempos antigos)
+
+def _fa_modelo():
+    """Alinhador forçado (wav2vec2 CTC, MMS_FA do torchaudio), uma vez por processo."""
+    global _FA
+    if _FA is None:
+        if os.environ.get("VSL_FA", "1") == "0":
+            _FA = False; return _FA
+        try:
+            import torch, torchaudio
+            b = torchaudio.pipelines.MMS_FA
+            dev = backends._gpu_torch()
+            if dev == "mps": dev = "cpu"       # CTC/conv no MPS dá diferenças
+            # Placa já cheia (o motor de voz reserva ~11 GB no mesmo processo):
+            # mais 1.2 GB do alinhador estouravam os 16 GB, a placa passava a
+            # usar memória compartilhada e cada frase levava 71 s em vez de 4.
+            # Com pouca memória livre o alinhador vai para a CPU (trechos de
+            # poucos segundos: ~1 s de CPU por segundo de áudio).
+            if os.environ.get("VSL_FA_DEV"):
+                dev = os.environ["VSL_FA_DEV"]
+            elif dev == "cuda":
+                try:
+                    livre, _tot = torch.cuda.mem_get_info()
+                    if livre < 4 * 1024**3: dev = "cpu"
+                except Exception:
+                    pass
+            # AMD (ROCm): os kernels fundidos de atenção quebram com
+            # hipErrorInvalidValue (mesmo defeito do F5 — ver backends). Sem
+            # isso o alinhador caía para a CPU: 17 s por 20 s de áudio, contra
+            # 0.11 s na placa.
+            if dev == "cuda" and getattr(torch.version, "hip", None):
+                torch.backends.cuda.enable_flash_sdp(False)
+                torch.backends.cuda.enable_mem_efficient_sdp(False)
+            m = b.get_model(with_star=True).to(dev).eval()
+            _FA = (m, b.get_dict(star="*"), b.sample_rate, dev)
+        except Exception as e:
+            print(f"  (alinhador de precisão indisponível: {str(e)[:120]} — "
+                  "ficam os tempos do transcritor)")
+            _FA = False
+    return _FA
+
+def fa_disponivel():
+    return bool(_fa_modelo())
+
+def _alinhar(x, sr, words, info=None):
+    """Refina [(palavra, t0, t1)] por alinhamento forçado contra o áudio.
+
+    Os tempos por palavra do transcritor saem ADIANTADOS: medido numa VSL real,
+    150–500 ms antes da fala ("That's" marcado em 82.30 s, a voz começa em
+    82.72 s; a frase "termina" em 86.14 s com a voz ainda soando até 86.36 s).
+    A janela de corte e as âncoras herdavam esse erro — palavra original
+    sobrando na borda, frase nova entrando fora do lugar. O alinhamento
+    forçado (CTC) acerta as bordas com ~20 ms.
+
+    Palavra sem letra alinhável (número, "$32") vira curinga; palavra com
+    confiança baixa fica com o tempo do transcritor deslocado pelo desvio dos
+    vizinhos bons. Se o trecho inteiro alinha mal (texto não bate com o
+    áudio), nada muda nele.
+    """
+    fa = _fa_modelo()
+    if not fa or not words: return [tuple(w) for w in words]
+    import torch, torchaudio
+    model, dic, fsr, dev = fa
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim > 1: x = x.mean(1)
+    total = len(x) / sr
+    letras = lambda w: [dic[c] for c in re.sub(r"[^a-z']", "", _fold(w)) if c in dic]
+    out = [list(w) for w in words]
+    # blocos de até ~22 s, cortados nas maiores pausas
+    blocos = []; ini = 0
+    for i in range(1, len(words) + 1):
+        fim = i == len(words)
+        if fim or (words[i][1] - words[ini][1] > 14 and words[i][1] - words[i-1][2] > 0.25) \
+                or words[i][1] - words[ini][1] > 22:
+            blocos.append((ini, i)); ini = i
+    fila = list(blocos)
+    while fila:
+        a, b = fila.pop(0)
+        ws = words[a:b]
+        t0 = max(0.0, ws[0][1] - 0.6)
+        t1 = min(total, ws[-1][2] + 1.2)
+        seg = torch.tensor(x[int(t0*sr):int(t1*sr)])[None]
+        if seg.shape[1] < sr * 0.2: continue
+        if sr != fsr:
+            seg = torchaudio.functional.resample(seg, sr, fsr)
+        toks = [letras(w[0]) or [dic["*"]] for w in ws]
+        alvo = [dic["*"]] + [t for tk in toks for t in tk] + [dic["*"]]
+        try:
+            with torch.inference_mode():
+                em, _ = model(seg.to(dev))
+                em = em.float().cpu()
+                if em.shape[1] < len(alvo) + 2: continue
+                al, sc = torchaudio.functional.forced_align(
+                    em, torch.tensor([alvo], dtype=torch.int32), blank=0)
+        except Exception as e:
+            print(f"  (alinhador falhou num trecho: {str(e)[:100]})")
+            continue
+        spans = torchaudio.functional.merge_tokens(al[0], sc[0].exp())
+        fr = seg.shape[1] / em.shape[1] / fsr
+        pos = 1; res = []
+        for w, tk in zip(ws, toks):
+            sp = spans[pos:pos+len(tk)]; pos += len(tk)
+            if not sp: res.append(None); continue
+            conf = float(np.mean([s.score for s in sp]))
+            res.append((sp[0].start*fr + t0, sp[-1].end*fr + t0, conf,
+                        tk == [dic["*"]]))
+        firmes = [k for k, r in enumerate(res)
+                  if r and not r[3] and r[2] >= 0.35 and 0.02 <= r[1]-r[0] <= 2.5]
+        if info is not None:
+            info.setdefault("blocos", []).append(
+                (round(ws[0][1], 1), len(ws), len(firmes),
+                 [(ws[k][0], round(res[k][2], 2) if res[k] else None)
+                  for k in range(len(ws)) if k not in set(firmes)][:8]))
+        if len(firmes) < max(1, 0.6 * len(ws)):
+            # texto não bate com o áudio em algum ponto (linha repetida pelo
+            # transcritor, por exemplo). Divide na maior pausa e tenta cada
+            # metade: o defeito fica contido num pedaço pequeno, que não muda.
+            if len(ws) >= 16:
+                meio = range(a + len(ws)//4, b - len(ws)//4)
+                c = max(meio, key=lambda i: words[i][1] - words[i-1][2])
+                fila[0:0] = [(a, c), (c, b)]
+            continue
+        # com o trecho alinhando bem, palavra de confiança média também vale
+        # (palavra curta e solta depois de pausa — "Gone." — mede 0.2–0.35 e
+        # está no lugar certo; o tempo do transcritor ali é o pior de todos)
+        fset = set(firmes)
+        cercada = lambda k: (k == 0 or k-1 in fset) and (k == len(ws)-1 or k+1 in fset)
+        bons = [k for k, r in enumerate(res)
+                if r and not r[3] and 0.02 <= r[1]-r[0] <= 2.5
+                and (r[2] >= 0.12 or (cercada(k) and 0.05 <= r[1]-r[0] <= 1.5))]
+        bset = set(bons)
+        for k, w in enumerate(ws):
+            if k in bset:
+                out[a+k][1], out[a+k][2] = res[k][0], res[k][1]
+            else:
+                viz = sorted(bons, key=lambda j: abs(j-k))[:4]
+                ds = float(np.median([res[j][0] - ws[j][1] for j in viz]))
+                de = float(np.median([res[j][1] - ws[j][2] for j in viz]))
+                out[a+k][1], out[a+k][2] = w[1] + ds, w[2] + de
+    # ordem e limites
+    prev = 0.0
+    for w in out:
+        w[1] = min(max(w[1], prev, 0.0), total)
+        w[2] = min(max(w[2], w[1] + 0.02), total + 0.02)
+        prev = w[2] if w[2] <= total else w[1]
+    return [(w[0], float(w[1]), float(w[2])) for w in out]
+
 def _asr_words(wav, lang="en"):
+    """Transcreve um trecho e devolve [(palavra, t0, t1)] em segundos, com os
+    tempos refinados pelo alinhador forçado quando ele existe (ver _alinhar)."""
+    ws = _asr_words_bruto(wav, lang)
+    if not ws or not _fa_modelo(): return ws
+    try:
+        x, sr = sf.read(wav, dtype="float32")
+        return _alinhar(x, sr, ws)
+    except Exception as e:
+        print(f"  (alinhador falhou: {str(e)[:100]} — tempos do transcritor)")
+        return ws
+
+def _asr_words_bruto(wav, lang="en"):
     """Transcreve um trecho e devolve [(palavra, t0, t1)] em segundos.
 
     Serve para dois fins ao mesmo tempo: conferir se o modelo engoliu alguma
@@ -1632,6 +1873,19 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
 
 def cmd_generate(a):
     # escolhe o checkpoint de voz do idioma (backends._F5_LANG)
+    # Placa AMD (ROCm): com o transcritor da conferência carregado na placa no
+    # MESMO processo do motor de voz, cada síntese passa de 3.4 s para 50-100 s
+    # (medido; não é falta de memória: 3.7 GB alocados de 16). Era isso que
+    # fazia uma VSL de 22 frases levar 40 min ou mais. Neste processo a placa
+    # fica só com a voz; a conferência (trechos de poucos segundos) roda na
+    # CPU: a volta inteira cai de ~100 s para ~13 s.
+    try:
+        import torch as _t
+        if getattr(_t.version, "hip", None):
+            os.environ.setdefault("VSL_ASR", "cpu")
+            os.environ.setdefault("VSL_FA_DEV", "cpu")
+    except Exception:
+        pass
     os.environ["VSL_TTS_LANG"] = getattr(a, "lang", "en")
     units = load(a.work, "units.json")
     pre = load(a.work, "preflight.json")
@@ -1684,6 +1938,13 @@ def cmd_generate(a):
         if not os.path.exists(t): return True   # gerado antes deste controle
         if open(t, encoding="utf-8").read() != u["spoken"]:
             return False
+        # as âncoras casam palavra gerada com palavra original: as duas têm de
+        # estar na MESMA base de tempo. Áudio gerado antes do alinhador é
+        # medido de novo (não regravado).
+        # Gerada antes do motor novo (voz de referência distante e tempos
+        # adiantados): regrava, para a frase ganhar a voz do próprio trecho.
+        if fa_disponivel() and not os.path.exists(p + ".fa"):
+            return False
         # Ficou com palavra faltando na rodada anterior: antes isso contava
         # como pronta e a rodada seguinte apagava o generate_problemas.json,
         # liberando o splice com a fala comida em silêncio.
@@ -1722,8 +1983,55 @@ def cmd_generate(a):
     # rodada > 0 = o usuário pediu para refazer frases ruins: sementes novas,
     # senão o modelo devolveria exatamente o mesmo áudio
     rodada = int(getattr(a, "rodada", 0) or 0)
+
+    # Referência LOCAL: o próprio trecho original da frase (mais as frases
+    # vizinhas do mesmo locutor até dar 6–11 s). A referência global é um único
+    # trecho de 9 s do arquivo: mesma pessoa, mas outro momento, outro tom,
+    # outra distância do microfone — a frase regravada destoava do entorno
+    # ("voz robotizada, dá para perceber a troca"). Medido: semelhança com a
+    # voz original daquele ponto 0.88 (global) -> 0.95 (local), sem palavra
+    # engolida. Passos 32 -> 64 quase não muda (0.88 -> 0.89).
+    _segs = read_srt(wd(a.work, "transcript.srt"))
+    _ix = {n: k for k, (n, _, _, _) in enumerate(_segs)}
+    _voz = {}
+    for g in pre["locutores"]:
+        for n in g.get("segments", []): _voz[n] = g["id"]
+    _loc_cache = {}
+    def _ref_local(u):
+        key = (u["a"], u["b"])
+        if key in _loc_cache: return _loc_cache[key]
+        r = None
+        try:
+            if os.environ.get("VSL_REF_LOCAL", "1") != "0" and u["a"] in _ix and u["b"] in _ix:
+                i0, i1 = _ix[u["a"]], _ix[u["b"]]
+                voz = _voz.get(u["a"], "principal")
+                mesma = lambda k: _voz.get(_segs[k][0], "principal") == voz
+                dur = lambda: _segs[i1][2] - _segs[i0][1]
+                colado = lambda k1, k2: _segs[k2][1] - _segs[k1][2] < 1.5
+                while dur() < 6.0 and i0 > 0 and mesma(i0-1) and colado(i0-1, i0) \
+                        and _segs[i1][2] - _segs[i0-1][1] <= 11.0: i0 -= 1
+                while dur() < 6.0 and i1 < len(_segs)-1 and mesma(i1+1) and colado(i1, i1+1) \
+                        and _segs[i1+1][2] - _segs[i0][1] <= 11.0: i1 += 1
+                if 3.5 <= dur() <= 12.0:
+                    t0 = max(0.0, _segs[i0][1] - 0.05)
+                    t1 = min(len(mono)/sr, _segs[i1][2] + 0.08)
+                    p = wd(a.work, f"gen/ref_u_{u['a']}_{u['b']}.wav")
+                    seg = np.concatenate([mono[int(t0*sr):int(t1*sr)],
+                                          np.zeros(int(PAD*sr), dtype=np.float32)])
+                    sf.write(p, seg, sr, subtype="PCM_16")
+                    p24 = p[:-4] + "_24k.wav"
+                    run(["ffmpeg", "-v", "error", "-y", "-i", p, "-ar", "24000", "-ac", "1", p24])
+                    os.remove(p)
+                    txt = " ".join(_segs[k][3] for k in range(i0, i1+1))
+                    r = (p24, _spoken(txt, {}), t1 - t0 + PAD)
+        except Exception as e:
+            print(f"    (sem referência local para u_{u['a']}_{u['b']}: {str(e)[:80]})")
+        _loc_cache[key] = r
+        return r
+
     for i, u in enumerate(todo, 1):
-        ref, rtext, rdur = refs.get(u["speaker"], refs["principal"])
+        ref_g = refs.get(u["speaker"], refs["principal"])
+        ref_l = _ref_local(u)
         out = wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav")
         tmp = out + ".try.wav"
         # frase que já saiu ruim antes: sementes novas a cada rodada, mesmo com
@@ -1781,6 +2089,9 @@ def cmd_generate(a):
             slack = (1.0, 1.0, 1.08, 1.15, 1.22, 1.30, 1.40, 1.50)[min(t, 7)]
             want = max(base, min(max(u.get("dur_tts", base), base*slack),
                                  base*slack)) if t else base
+            # local nas duas primeiras tentativas; se o modelo tropeçar com ela
+            # (engolir palavra), as seguintes voltam para a referência global
+            ref, rtext, rdur = ref_l if (ref_l and t < 2) else ref_g
             try:
                 backends.synth(u["spoken"], ref, rtext, rdur + want,
                                tmp, seed=1 + t*17 + 7919*rodada_u, steps=32, venv_py=VENV_PY)
@@ -1833,6 +2144,13 @@ def cmd_generate(a):
         # texto (ver _fresco). Só quando o arquivo foi realmente escrito.
         if os.path.exists(out):
             open(out + ".txt", "w", encoding="utf-8").write(u["spoken"])
+            if fa_disponivel():
+                open(out + ".fa", "w").write(str(FA_VERSAO))
+            # voz REAL usada (o roteador pode ter reatribuído) e áudio novo =
+            # acabamento de voz anterior não vale mais
+            open(out + ".spk", "w", encoding="utf-8").write(u["speaker"])
+            for ext in (".hg", ".local.wav", ".local.words.json"):
+                if os.path.exists(out + ext): os.remove(out + ext)
             fp = out + ".faltou.json"
             if best is not None and best[1]:
                 json.dump(best[1], open(fp, "w"))
@@ -1880,6 +2198,174 @@ def cmd_generate(a):
         sys.exit(f"\n  {falhas} unidade(s) falharam. Rode 'generate' de novo — "
                  "ele só refaz o que falta.")
     print("\nDepois rode: splice")
+
+# ---------------------------------------------------- acabamento de voz (S2S)
+#
+# Opcional: as frases já regravadas pelo motor local passam por um serviço de
+# troca de voz (speech to speech) com um clone do locutor. O S2S mantém as
+# palavras e o TEMPO da gravação que entra, então o encaixe medido aqui vale
+# igual; o que muda é o timbre e a banda (o motor local corta acima de 12 kHz).
+# O vsl.py só prepara e adota os arquivos — quem fala com o serviço é o app.
+
+def _spk_da_unidade(work, u):
+    try:
+        return open(wd(work, f"gen/u_{u['a']}_{u['b']}.wav.spk"),
+                    encoding="utf-8").read().strip() or u["speaker"]
+    except Exception:
+        return u["speaker"]
+
+
+def cmd_voz_prep(a):
+    """Monta, por locutor, a gravação-fonte do clone (hg/fonte_<voz>.wav) e os
+    lotes a converter (hg/lote_<voz>_<k>.wav = frases geradas, em fila, com
+    0.7 s de silêncio entre elas; até 270 s por lote). Grava hg/plano.json."""
+    units = load(a.work, "units.json"); pre = load(a.work, "preflight.json")
+    segs = read_srt(wd(a.work, "transcript.srt"))
+    mono, sr = _mono(a.work)
+    d = wd(a.work, "hg"); os.makedirs(d, exist_ok=True)
+    for f in os.listdir(d):
+        if f.startswith("lote_"): os.remove(os.path.join(d, f))
+    por_voz = {}
+    for u in units:
+        p = wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav")
+        if not os.path.exists(p) or os.path.exists(p + ".hg"): continue
+        por_voz.setdefault(_spk_da_unidade(a.work, u), []).append(u)
+    usados = {n for u in units for n in range(u["a"], u["b"] + 1)}
+    segvoz = {}
+    for g in pre["locutores"]:
+        for n in g.get("segments", []): segvoz[n] = g["id"]
+    res = {"vozes": [], "lotes": []}
+    GAP = 0.7
+    for spk, us in por_voz.items():
+        cand = [(n, s, e) for n, s, e, t in segs
+                if segvoz.get(n, "principal") == spk and e - s >= 1.2]
+        fora = [c for c in cand if c[0] not in usados] or cand
+        fora.sort(key=lambda c: -(c[2] - c[1]))
+        esc = []; tot = 0.0
+        for c in fora:
+            esc.append(c); tot += c[2] - c[1]
+            if tot >= 80: break
+        esc.sort(key=lambda c: c[1])
+        fonte = None
+        if tot >= 12:
+            y = np.concatenate([np.concatenate(
+                [mono[int(max(0, s - 0.05)*sr):int((e + 0.12)*sr)],
+                 np.zeros(int(0.15*sr), np.float32)]) for _, s, e in esc])
+            fonte = os.path.join(d, f"fonte_{spk}.wav")
+            sf.write(fonte, y, sr, subtype="PCM_16")
+        res["vozes"].append({"spk": spk, "fonte": fonte, "segundos": round(tot, 1),
+                             "frases": len(us)})
+        if not fonte:
+            print(f"  voz {spk}: só {tot:.0f} s de fala limpa — pouca para clonar; "
+                  f"{len(us)} frase(s) ficam com a voz local")
+            continue
+        k = 0; itens = []; buf = []; pos = 0; gsr = None
+        def fecha():
+            nonlocal k, itens, buf, pos
+            if not itens: return
+            arq = os.path.join(d, f"lote_{spk}_{k}.wav")
+            sf.write(arq, np.concatenate(buf), gsr, subtype="PCM_16")
+            res["lotes"].append({"spk": spk, "arquivo": arq, "sr": gsr,
+                                 "amostras": pos, "itens": itens})
+            k += 1; itens = []; buf = []; pos = 0
+        for u in us:
+            x, s = sf.read(wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav"), dtype="float32")
+            if x.ndim > 1: x = x.mean(1)
+            if gsr is None: gsr = s
+            if s != gsr:
+                from math import gcd as _gcd
+                from scipy.signal import resample_poly as _rp
+                _k = _gcd(int(gsr), int(s))
+                x = _rp(x, int(gsr)//_k, int(s)//_k).astype(np.float32)
+            if itens and (pos + len(x))/gsr > 270: fecha()
+            itens.append({"u": f"u_{u['a']}_{u['b']}", "ini": pos, "n": len(x)})
+            buf += [x, np.zeros(int(GAP*gsr), np.float32)]
+            pos += len(x) + int(GAP*gsr)
+        fecha()
+    save(a.work, "hg/plano.json", res)
+    total = sum(l["amostras"]/l["sr"] for l in res["lotes"])
+    print(f"OK {len(res['lotes'])} lote(s), {total:.0f} s, {len(res['vozes'])} voz(es)")
+
+
+def cmd_voz_adotar(a):
+    """Recorta cada lote convertido (hg/lote_*.conv.wav) de volta nas frases e
+    adota a versão convertida no lugar da local — só quando ela passa nas
+    mesmas conferências: duração do lote igual, nenhuma palavra faltando e voz
+    não menos parecida com o original que a local. O resto fica com a local."""
+    plano = load(a.work, "hg/plano.json")
+    units = {f"u_{u['a']}_{u['b']}": u for u in load(a.work, "units.json")}
+    mono, sr = _mono(a.work)
+    lang = getattr(a, "lang", "en")
+    ok = 0; mant = []
+    for l in plano["lotes"]:
+        conv = l["arquivo"][:-4] + ".conv.wav"
+        if not os.path.exists(conv):
+            mant += [(it["u"], "lote não convertido") for it in l["itens"]]; continue
+        y, ysr = sf.read(conv, dtype="float32")
+        if y.ndim > 1: y = y.mean(1)
+        esperado = l["amostras"]/l["sr"]
+        if abs(len(y)/ysr - esperado) > max(0.25, 0.01*esperado):
+            mant += [(it["u"], f"lote voltou com {len(y)/ysr:.1f} s (era {esperado:.1f} s)")
+                     for it in l["itens"]]
+            continue
+        f = (len(y)/ysr)/esperado
+        for it in l["itens"]:
+            u = units.get(it["u"])
+            p = wd(a.work, f"gen/{it['u']}.wav")
+            if u is None or not os.path.exists(p):
+                mant.append((it["u"], "frase não existe mais")); continue
+            i0 = int(round(it["ini"]/l["sr"]*f*ysr))
+            i1 = int(round((it["ini"] + it["n"])/l["sr"]*f*ysr))
+            seg = y[i0:i1].copy()
+            xl, sl = sf.read(p, dtype="float32")
+            if xl.ndim > 1: xl = xl.mean(1)
+            # mesmo volume da versão local (a emenda foi medida com ele)
+            rl = float(np.sqrt((xl**2).mean()) + 1e-9); rs = float(np.sqrt((seg**2).mean()) + 1e-9)
+            seg = np.clip(seg*(rl/rs), -1.0, 1.0).astype(np.float32)
+            tmp = p + ".hg.try.wav"
+            sf.write(tmp, seg, ysr, subtype="PCM_16")
+            gw = _asr_words(tmp, lang)
+            falado = u.get("spoken") or u["text"]
+            miss = _missing(falado, " ".join(w for w, _, _ in gw))
+            eo = _emb_audio(mono[int(u["start"]*sr):int(u["end"]*sr)], sr)
+            s_loc = _cos(_emb_audio(xl, sl), eo); s_hg = _cos(_emb_audio(seg, ysr), eo)
+            motivo = ""
+            if miss: motivo = f"faltou {miss}"
+            elif s_loc is not None and s_hg is not None and s_hg < s_loc - 0.10:
+                motivo = f"voz menos parecida ({s_hg:.2f} contra {s_loc:.2f} da local)"
+            if motivo:
+                os.remove(tmp); mant.append((it["u"], motivo)); continue
+            if not os.path.exists(p + ".local.wav"):
+                shutil.copyfile(p, p + ".local.wav")
+                if os.path.exists(p + ".words.json"):
+                    shutil.copyfile(p + ".words.json", p + ".local.words.json")
+            os.replace(tmp, p)
+            json.dump(gw, open(p + ".words.json", "w"))
+            open(p + ".hg", "w").write("1")
+            ok += 1
+            print(f"  {it['u']} convertida (voz {s_hg if s_hg is not None else 0:.2f}, "
+                  f"local {s_loc if s_loc is not None else 0:.2f})", flush=True)
+    for nome, motivo in mant:
+        print(f"  {nome} fica com a voz local: {motivo}")
+    save(a.work, "hg/resultado.json", {"convertidas": ok, "mantidas": mant})
+    print(f"OK {ok} convertida(s), {len(mant)} mantida(s)")
+
+
+def cmd_voz_desfazer(a):
+    """Volta todas as frases para a versão do motor local."""
+    n = 0
+    d = wd(a.work, "gen")
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if not f.endswith(".wav.hg"): continue
+        p = os.path.join(d, f[:-3])
+        if os.path.exists(p + ".local.wav"):
+            os.replace(p + ".local.wav", p)
+            if os.path.exists(p + ".local.words.json"):
+                os.replace(p + ".local.words.json", p + ".words.json")
+            n += 1
+        os.remove(p + ".hg")
+    print(f"OK {n} frase(s) de volta à voz local")
+
 
 # ---------------------------------------------------------------- splice
 
@@ -2055,8 +2541,14 @@ def cmd_splice(a):
         p = wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav")
         if not os.path.exists(p):
             print(f"  falta gen/u_{u['a']}_{u['b']}.wav — pulando"); continue
-        g24, _ = sf.read(p)
-        g = resample_poly(g24.astype(np.float32), SR, 24000).astype(np.float32)
+        g24, gsr = sf.read(p)
+        if g24.ndim > 1: g24 = g24.mean(1)
+        if gsr == SR:
+            g = g24.astype(np.float32)
+        else:
+            from math import gcd as _gcd
+            _k = _gcd(int(SR), int(gsr))
+            g = resample_poly(g24.astype(np.float32), int(SR)//_k, int(gsr)//_k).astype(np.float32)
         # O F5 preenche duração sobrando com BALBUCIO — ruído vocal acima do
         # limiar do trim(). Auditado: um jato de 135 ms a -7 dB depois da
         # última palavra, ouvido como sílaba fantasma ("and") ou como trecho
@@ -2380,17 +2872,60 @@ def cmd_verify(a):
             for k, w0 in enumerate(ws):
                 vtok.append((w0, s0 + (e0-s0)*k/max(len(ws), 1)))
         PAR = ("the","a","and","of","to","in","is","it","you","your")
+        import difflib as _dl2
+        try:
+            _un = {(u["a"], u["b"]): u for u in load(a.work, "units.json")}
+        except Exception:
+            _un = {}
+        _novos = set()
+        try:
+            _sw = load(a.work, "swaps.json")
+            for _t in [t.get("replace", "") for t in _sw.get("terms", [])] \
+                    + list((_sw.get("spoken") or {}).values()):
+                _novos |= {_som(w) for w in _TOK(_t)}
+        except Exception:
+            pass
         for x in stats:
-            lo, hi = x["i0"] - 0.5, x["i1"] + 1.8
+            u = _un.get((x.get("a"), x.get("b")))
+            sus = []
+            # (1) Conta exata, sem ASR: o que a emenda substituiu é o áudio
+            # ORIGINAL entre i0 e i1. Se o texto original da frase tem palavra
+            # que NÃO está nesse trecho (está antes/depois, fora da janela), a
+            # regravação a diz de novo e ela fica DUAS vezes; se o trecho tem
+            # palavra que o texto não tem, ela some. Pega o caso real
+            # ("erections" antes da janela + "erections" regravado), que a
+            # conferência por ASR não acusa porque o transcritor engole a
+            # repetição ao ouvir.
+            if u and u.get("orig"):
+                dentro = [t for w, a0, b0 in wall
+                          if x["i0"] - 0.03 <= (a0 + b0)/2 <= x["i1"] + 0.03 for t in _TOK(w)]
+                texto = _TOK(u["orig"])
+                for tag, i1_, i2_, j1_, j2_ in _dl2.SequenceMatcher(
+                        None, texto, dentro, autojunk=False).get_opcodes():
+                    if tag == "delete" and (i1_ == 0 or i2_ == len(texto)):
+                        sus.append("fora da janela: " + " ".join(texto[i1_:i2_]))
+            # (2) Repetição DENTRO do que foi regravado (o motor de voz
+            # gaguejou): bigrama 2+ vezes na saída e mais vezes do que no texto
+            # esperado ali. O esperado leva 2.5 s de vizinhança original de
+            # cada lado, porque os tempos do verify.srt são interpolados por
+            # segmento e uma palavra vizinha "escorrega" para dentro da janela
+            # — comparar com a janela seca dava 3-4 alarmes falsos por VSL.
+            lo, hi = x["i0"] - 0.3, x["i1"] + 0.3
             ot = _numwords([w for w, t0 in vtok if lo <= t0 <= hi])
-            # mesma tokenização dos dois lados: "5.5." via _AW virava "55" e
-            # acusava "five five" dobrado onde o original tinha "fifty five"
-            gt = _numwords([t for w, a0, b0 in wall if lo <= a0 <= hi for t in _TOK(w)])
+            antes = [t for w, a0, b0 in wall if x["i0"] - 2.5 <= a0 < x["i0"] for t in _TOK(w)]
+            depois = [t for w, a0, b0 in wall if x["i1"] < a0 <= x["i1"] + 2.5 for t in _TOK(w)]
+            meio = (_TOK(u.get("spoken") or u["text"]) + _TOK(u["text"])) if u else \
+                   [t for w, a0, b0 in wall if x["i0"] <= a0 <= x["i1"] for t in _TOK(w)]
+            gt = _numwords(antes + meio + depois)
             bo, bg = Counter(zip(ot, ot[1:])), Counter(zip(gt, gt[1:]))
-            sus = [bgm for bgm, n in bo.items() if n >= 2 and n > bg.get(bgm, 0)
-                   and not all(w in PAR for w in bgm)]
+            # o nome NOVO aparece em frases vizinhas (que não estão no esperado,
+            # feito do original) e o transcritor o escreve pelo som ("gel"):
+            # bigrama só de palavras do termo novo não é repetição
+            sus += [" ".join(bgm) for bgm, n in bo.items() if n >= 2 and n > bg.get(bgm, 0)
+                    and not all(w in PAR for w in bgm)
+                    and not all(_som(w) in _novos for w in bgm)]
             if sus:
-                duplas.append((x["i0"], [" ".join(b) for b in sus][:3]))
+                duplas.append((x["i0"], sus[:3]))
         # identidade de voz janela a janela: saída vs voz ORIGINAL no mesmo ponto
         vsrc = wd(a.work, "voice.wav")
         Vm = Ym
@@ -2504,6 +3039,8 @@ def main():
                    "Quando fornecido, o pipeline trabalha só na voz e remixa no fim.")
     add("preflight", cmd_preflight)
     q = add("refine", cmd_refine); q.add_argument("--lang", default="en")
+    q.add_argument("--realinhar", action="store_true",
+                   help="só refaz os tempos do words_all existente pelo alinhador")
     q = add("plan", cmd_plan); q.add_argument("--swaps", required=True)
     q.add_argument("--lang", default="en")
     q = add("generate", cmd_generate)
@@ -2523,6 +3060,9 @@ def main():
     q = add("splice", cmd_splice); q.add_argument("--lang", default="en")
     q = add("verify", cmd_verify); q.add_argument("--lang", default="en")
     add("srt", cmd_srt)
+    add("voz_prep", cmd_voz_prep)
+    q = add("voz_adotar", cmd_voz_adotar); q.add_argument("--lang", default="en")
+    add("voz_desfazer", cmd_voz_desfazer)
     q = add("retempo", cmd_retempo); q.add_argument("--units", required=True)
     q.add_argument("--lang", default="en")
     a = p.parse_args()

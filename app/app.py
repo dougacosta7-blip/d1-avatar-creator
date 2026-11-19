@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.6.4"
+APP_VERSION = "6.7.0"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -179,6 +179,7 @@ DEFAULTS = {
     "vs_speed": 1.0,
     "my_voices": [],
     "vsl_lang": "en",
+    "vsl_voz": "local",
     "vsl_music": True,
     "vsl_swaps": [],
 }
@@ -3719,6 +3720,9 @@ VSL_SKILL_DIRS = [
     Path(__file__).resolve().parent / "vsl-term-swap",
 ]
 
+VSL_VOZES = {"Local": "local", "Local + HeyGen": "heygen"}
+VSL_VOZ_LABEL = {v: k for k, v in VSL_VOZES.items()}
+
 VSL_ETAPAS = [
     ("preparar", "Preparar o áudio"),
     ("separar", "Separar voz e música"),
@@ -3727,6 +3731,7 @@ VSL_ETAPAS = [
     ("locutores", "Identificar locutores"),
     ("planejar", "Planejar as trocas"),
     ("gerar", "Regravar as frases alteradas"),
+    ("voz", "Acabamento de voz (HeyGen)"),
     ("emendar", "Emendar no áudio original"),
     ("conferir", "Conferir o resultado"),
     ("legendas", "Legendas e arquivos finais"),
@@ -4131,6 +4136,12 @@ class VslRunner:
         # palavras que o usuário ouviu no áudio e a conferência não reconhece
         self.ignorar: list[str] = []
         self.rodada = 0          # sobe a cada "Refazer só essas" (sementes novas)
+        # acabamento de voz: troca a voz das frases regravadas no HeyGen
+        self.voz_hg = False
+        self.api = None
+        self.nome = Path(src).stem
+        self.aviso_voz = ""
+        self.aviso_voz_sobra = ""
         self.retempo_units: list[str] = []   # frases para corrigir o tempo
         self.pular_textos: list[str] = []    # frases que não são faladas ali
         self.problemas: list = []
@@ -4344,7 +4355,132 @@ class VslRunner:
             pass
         self._finalizar()
 
+    # -- acabamento de voz (opcional) -----------------------------------------
+    def _acabamento_voz(self):
+        gen = self.work / "gen"
+        tem_hg = gen.exists() and any(gen.glob("*.wav.hg"))
+        self.aviso_voz = ""
+        self.aviso_voz_sobra = ""
+        if not self.voz_hg:
+            if tem_hg:      # o usuário voltou para "Local": desfaz a troca de voz
+                self._exec(self._vsl("voz_desfazer", str(self.work)), "voz")
+            else:
+                self.on_step("voz", "skip", "voz local")
+            return
+        try:
+            self._voz_heygen()
+        except JobCancelado:
+            raise
+        except Exception as exc:
+            # o áudio local já está pronto e conferido: falha aqui não derruba
+            # a entrega, só fica sem o acabamento
+            self.on_step("voz", "fail", "")
+            motivo = erro_amigavel(str(exc))
+            self.on_log(f"acabamento de voz não foi feito: {motivo}")
+            self.aviso_voz = (f"O acabamento de voz no HeyGen não foi feito ({motivo}). "
+                              "O áudio saiu com a voz do motor local.")
+
+    def _voz_heygen(self):
+        if self.api is None:
+            raise RuntimeError("entre na sua conta HeyGen primeiro")
+        self._exec(self._vsl("voz_prep", str(self.work)), "voz")
+        self.on_step("voz", "run", "")
+        pasta = self.work / "hg"
+        plano = json.loads((pasta / "plano.json").read_text("utf-8"))
+        lotes = plano.get("lotes") or []
+        vp = pasta / "vozes.json"
+        try:
+            vozes = json.loads(vp.read_text("utf-8"))
+        except Exception:
+            vozes = {}
+        # As vozes clonadas são só de trabalho: saem da conta HeyGen quando a
+        # etapa termina — dando certo, dando erro ou cancelada. O vozes.json
+        # existe para achar (e apagar) voz que sobrou de uma rodada interrompida.
+        try:
+            if lotes:
+                self._voz_heygen_rodar(plano, lotes, vozes, vp)
+            else:
+                self.on_step("voz", "ok", "")
+        finally:
+            self._voz_heygen_apagar(vozes, vp)
+
+    def _voz_heygen_apagar(self, vozes: dict, vp: Path):
+        sobrou = {}
+        for spk, vid in list(vozes.items()):
+            try:
+                self.api.delete_voice(vid)
+                self.on_log(f"voz clonada “{spk}” apagada da conta HeyGen")
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "404" in msg or "not found" in msg:
+                    continue            # já não existe
+                sobrou[spk] = vid
+                self.on_log(f"não consegui apagar a voz clonada “{spk}”: "
+                            f"{erro_amigavel(str(exc))}")
+        try:
+            if sobrou:
+                vp.write_text(json.dumps(sobrou), "utf-8")
+            elif vp.exists():
+                vp.unlink()
+        except Exception:
+            pass
+        if sobrou:
+            self.aviso_voz_sobra = (
+                f"{len(sobrou)} voz(es) clonada(s) de trabalho não puderam ser apagadas da "
+                "conta HeyGen (nome começa com “VSL ”). Apague na aba Voz ou no site.")
+
+    def _voz_heygen_rodar(self, plano: dict, lotes: list, vozes: dict, vp: Path):
+        for v in plano.get("vozes") or []:
+            spk = v["spk"]
+            if not v.get("fonte"):
+                continue
+            vid = vozes.get(spk)
+            if vid:
+                try:
+                    if self.api.get_voice(vid)["status"] in ("failed", "deleted"):
+                        vid = None
+                except Exception:
+                    vid = None
+            if not vid:
+                self.on_log(f"clonando a voz “{spk}” no HeyGen "
+                            f"({v.get('segundos', 0):.0f} s de fala limpa)...")
+                asset = self.api.upload(v["fonte"])
+                vid = self.api.clone_voice(asset, f"VSL {self.nome[:34]} {spk}"[:60],
+                                           self.lang, sem_ruido=False)
+                vozes[spk] = vid
+                vp.write_text(json.dumps(vozes), "utf-8")
+            for _ in range(72):
+                if self.cancelado:
+                    raise JobCancelado()
+                st = self.api.get_voice(vid)
+                if st["status"] in ("active", "complete", "completed", "ready"):
+                    break
+                if st["status"] == "failed":
+                    vozes.pop(spk, None)
+                    vp.write_text(json.dumps(vozes), "utf-8")
+                    raise RuntimeError(f"o HeyGen recusou o clone da voz “{spk}”: "
+                                       f"{st.get('motivo') or 'sem motivo informado'}")
+                time.sleep(5)
+            else:
+                raise RuntimeError("o clone de voz demorou demais para ficar pronto")
+        for i, lote in enumerate(lotes, 1):
+            if self.cancelado:
+                raise JobCancelado()
+            vid = vozes.get(lote["spk"])
+            if not vid:
+                continue
+            dur = lote["amostras"] / lote["sr"]
+            self.on_log(f"HeyGen trocando a voz do lote {i} de {len(lotes)} "
+                        f"({dur:.0f} s de frases)...")
+            self.on_progress((i - 1) / len(lotes))
+            asset = self.api.upload(lote["arquivo"])
+            r = self.api.convert_speech(vid, asset, False)
+            download(r["url"], lote["arquivo"][:-4] + ".conv.wav")
+        self.on_progress(None)
+        self._exec(self._vsl("voz_adotar", str(self.work), "--lang", self.lang), "voz")
+
     def _finalizar(self):
+        self._acabamento_voz()
         splice = self._exec(self._vsl("splice", str(self.work), "--lang",
                                       self.lang), "emendar")
         m = re.search(r"(?:master preservado bit a bit|intacto bit a bit): "
@@ -4367,6 +4503,17 @@ class VslRunner:
         if m:
             alertas.append(f"{m.group(1)} trecho(s) com voz um pouco diferente "
                            "da original — ouça esses pontos")
+        if self.aviso_voz_sobra:
+            alertas.insert(0, self.aviso_voz_sobra)
+        if self.aviso_voz:
+            alertas.insert(0, self.aviso_voz)
+        try:
+            rv = json.loads((self.work / "hg" / "resultado.json").read_text("utf-8"))
+            if self.voz_hg and not self.aviso_voz:
+                self.resultado["voz_hg"] = (int(rv.get("convertidas", 0)),
+                                            len(rv.get("mantidas") or []))
+        except Exception:
+            pass
         self.resultado["alertas"] = alertas
 
         self._exec(self._vsl("srt", str(self.work)), "legendas")
@@ -9495,6 +9642,17 @@ class App(ctk.CTk):
         if self.cfg.get("vsl_music", True):
             self.vsl_music.select()
         self.vsl_music.pack(side="left", padx=24)
+        ctk.CTkLabel(opts, text="Voz", text_color=TXT_DIM,
+                     font=ctk.CTkFont(size=12)).pack(side="left", padx=(8, 8))
+        self.vsl_voz = ChipGroup(opts, list(VSL_VOZES),
+                                 VSL_VOZ_LABEL.get(self.cfg.get("vsl_voz", "local"), "Local"),
+                                 self._vsl_voz_changed)
+        self.vsl_voz.pack(side="left")
+        Tooltip(self.vsl_voz, "Local: as frases são regravadas neste computador, sem "
+                              "gastar crédito. Local + HeyGen: depois disso, o HeyGen "
+                              "troca a voz dessas frases por um clone do locutor (som "
+                              "completo, com agudos). Gasta créditos e cria uma voz "
+                              "clonada por locutor na sua conta, que o app apaga ao terminar.")
         Tooltip(self.vsl_music, "Ligado: o app separa voz e fundo antes de mexer, "
                                 "e usa o fundo real dentro dos trechos regravados. "
                                 "Desligue só se o arquivo for voz pura.")
@@ -9562,7 +9720,7 @@ class App(ctk.CTk):
         self.vsl_steps = {}
         col = None
         for i, (chave, nome) in enumerate(VSL_ETAPAS):
-            if i % 5 == 0:
+            if i % 6 == 0:
                 col = ctk.CTkFrame(steps, fg_color="transparent")
                 col.pack(side="left", fill="x", expand=True, anchor="n")
             linha = ctk.CTkFrame(col, fg_color="transparent")
@@ -9788,6 +9946,44 @@ class App(ctk.CTk):
     def _vsl_lang_changed(self, valor: str):
         self.cfg["vsl_lang"] = VSL_LANGS.get(valor, "en")
         save_cfg(self.cfg)
+
+    def _vsl_voz_changed(self, valor: str):
+        self.cfg["vsl_voz"] = VSL_VOZES.get(valor, "local")
+        save_cfg(self.cfg)
+
+    def _vsl_config_voz(self, perguntar: bool) -> bool:
+        """Passa a escolha de voz para o runner. Com HeyGen e `perguntar`,
+        confirma o gasto antes. False = o usuário cancelou."""
+        r = self.vsl_runner
+        quer = self.cfg.get("vsl_voz", "local") == "heygen"
+        if quer and not self.api:
+            messagebox.showinfo(APP_NAME, "Para usar “Local + HeyGen”, entre na sua conta "
+                                "HeyGen primeiro (botão no topo). Ou escolha “Local”.",
+                                parent=self)
+            return False
+        if quer and perguntar:
+            minutos = float(self.vsl_resultado.get("minutos") or 0)
+            taxa = self._vc_taxa()
+            custo = (f"Estimativa pelo que já foi medido: ~{max(1, math.ceil(minutos * taxa))} "
+                     "créditos." if taxa and minutos else
+                     "A HeyGen não publica o preço da troca de voz; o saldo mostra o "
+                     "débito ao terminar.")
+            resp = messagebox.askyesnocancel(
+                APP_NAME,
+                "Acabamento de voz no HeyGen\n\n"
+                "• O app clona a voz de cada locutor das frases trocadas na sua conta "
+                "HeyGen (uma voz por locutor, com o nome “VSL …”) e apaga essas vozes da conta assim que termina.\n"
+                f"• Depois troca a voz das frases regravadas (~{minutos:.1f} min). {custo}\n"
+                "• Use só com voz que você tem permissão de usar.\n\n"
+                "Se o HeyGen falhar, o áudio sai com a voz local.\n\n"
+                "Sim = com HeyGen   ·   Não = só local desta vez   ·   Cancelar = não gerar",
+                parent=self)
+            if resp is None:
+                return False
+            quer = bool(resp)
+        r.voz_hg = quer
+        r.api = self.api if quer else None
+        return True
 
     def _vsl_music_changed(self):
         self.cfg["vsl_music"] = bool(self.vsl_music.get())
@@ -16036,6 +16232,8 @@ class App(ctk.CTk):
                                    + "\n".join(sorted(pendente)), parent=self):
                 self._vsl_aplicar_variantes()
                 return
+        if not self._vsl_config_voz(True):
+            return
         self.vsl_runner_fase = 2
         self._vsl_set_state(3)
         self.vsl_status.configure(text="Regravando as frases alteradas...",
@@ -16416,6 +16614,10 @@ class App(ctk.CTk):
         if r.get("preservado"):
             linhas.append(f"{r['preservado']:.1f}% do original ficou intacto, "
                           "amostra por amostra")
+        if r.get("voz_hg"):
+            c, m = r["voz_hg"]
+            linhas.append(f"acabamento HeyGen: {c} frase(s) com a voz trocada"
+                          + (f", {m} ficaram com a voz local (ver Detalhes)" if m else ""))
         if r.get("similaridade"):
             om = r.get("omissoes", 0)
             linhas.append(f"leitura de conferência bate {r['similaridade']:.1f}% "
