@@ -105,7 +105,7 @@ if errorlevel 1 (
   echo        ok: Area de Trabalho e Menu Iniciar
 )
 :atalho_fim
-> "%DEST%\instalado.txt" echo v6.7.0
+> "%DEST%\instalado.txt" echo v6.7.1
 
 rem ------------------------------------------------------- 5. Parte Local
 echo  [5/5] Parte Local ^(abas VSL, Legenda e Demucs^)

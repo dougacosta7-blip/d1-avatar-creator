@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.7.0"
+APP_VERSION = "6.7.1"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -620,6 +620,16 @@ def open_in_finder(path: str) -> None:
             subprocess.Popen(["xdg-open", path])
     except Exception:
         pass
+
+
+def fmt_dur(sec: float) -> str:
+    """Duração por extenso: 45 s · 3 min 20 s · 1 h 05 min."""
+    sec = max(0, int(round(sec)))
+    if sec < 60:
+        return f"{sec} s"
+    if sec < 3600:
+        return f"{sec // 60} min {sec % 60:02d} s"
+    return f"{sec // 3600} h {sec % 3600 // 60:02d} min"
 
 
 def fmt_time(sec: float) -> str:
@@ -4495,6 +4505,14 @@ class VslRunner:
         self.resultado["omissoes"] = (0 if not m or m.group(1) == "nenhuma"
                                       else int(m.group(1)))
         alertas = []
+        # conferência frase a frase: é a que vale (a nota do arquivo inteiro
+        # muda de uma leitura para outra e aponta "omissão" onde nada mudou)
+        m = re.search(r"frases conferidas uma a uma: (\d+) de (\d+)", verify)
+        if m:
+            self.resultado["conferidas"] = (int(m.group(1)), int(m.group(2)))
+            if int(m.group(1)) < int(m.group(2)):
+                alertas.append(f"{int(m.group(2)) - int(m.group(1))} frase(s) trocada(s) não "
+                               "conferiram palavra por palavra — ouça os pontos do relatório")
         m = re.search(r"FRASE DOBRADA em (\d+)", verify)
         if m:
             alertas.append(f"{m.group(1)} trecho(s) podem ter frase repetida "
@@ -16022,9 +16040,11 @@ class App(ctk.CTk):
         self.after(20, self._ajustar_rolagem_suave)
 
     def _vsl_reset_steps(self):
+        self._vsl_t0, self._vsl_dur = {}, {}
+        nomes = dict(VSL_ETAPAS)
         for chave, (ic, lb) in self.vsl_steps.items():
             ic.configure(image=icon("loader", 13, OFF))
-            lb.configure(text_color=OFF)
+            lb.configure(text=nomes.get(chave, ""), text_color=OFF)
         self.vsl_bar.configure(mode="determinate")
         self.vsl_bar.set(0)
 
@@ -16051,6 +16071,17 @@ class App(ctk.CTk):
         if ic is None:
             return
         nome = dict(VSL_ETAPAS)[chave]
+        # quanto cada etapa levou (uma etapa pode rodar em mais de um pedaço:
+        # os tempos somam)
+        if not hasattr(self, "_vsl_t0"):
+            self._vsl_t0, self._vsl_dur = {}, {}
+        if estado == "run":
+            self._vsl_t0[chave] = time.time()
+        elif chave in self._vsl_t0:
+            self._vsl_dur[chave] = (self._vsl_dur.get(chave, 0.0)
+                                    + time.time() - self._vsl_t0.pop(chave))
+        levou = self._vsl_dur.get(chave, 0.0)
+        tempo = f"  ·  {fmt_dur(levou)}" if levou >= 1 else ""
         if estado == "run":
             ic.configure(image=icon("loader", 13, CYAN))
             lb.configure(text=nome + "…", text_color=TXT)
@@ -16060,14 +16091,14 @@ class App(ctk.CTk):
                 self.vsl_bar.start()
         elif estado == "ok":
             ic.configure(image=icon("check", 13, GREEN))
-            lb.configure(text=nome, text_color=TXT_DIM)
+            lb.configure(text=nome + tempo, text_color=TXT_DIM)
         elif estado == "skip":
             ic.configure(image=icon("check", 13, OFF))
             lb.configure(text=f"{nome} · {detalhe}" if detalhe else nome,
                          text_color=OFF)
         elif estado == "fail":
             ic.configure(image=icon("warn", 13, RED))
-            lb.configure(text=nome, text_color=RED)
+            lb.configure(text=nome + tempo, text_color=RED)
         if estado != "run":
             try:
                 self.vsl_bar.stop()
@@ -16618,11 +16649,18 @@ class App(ctk.CTk):
             c, m = r["voz_hg"]
             linhas.append(f"acabamento HeyGen: {c} frase(s) com a voz trocada"
                           + (f", {m} ficaram com a voz local (ver Detalhes)" if m else ""))
-        if r.get("similaridade"):
+        if r.get("conferidas"):
+            ok, n = r["conferidas"]
+            linhas.append(f"{ok} de {n} frases trocadas conferem palavra por palavra"
+                          + ("" if ok == n else " (as outras estão no relatório: ouça esses pontos)"))
+        elif r.get("similaridade"):
             om = r.get("omissoes", 0)
             linhas.append(f"leitura de conferência bate {r['similaridade']:.1f}% "
                           f"com o roteiro · {om or 'nenhuma'} omissão"
                           + ("" if om == 1 else "" if not om else "s") + " apontada")
+        total = sum(getattr(self, "_vsl_dur", {}).values())
+        if total >= 1:
+            linhas.append(f"tempo das etapas desta rodada: {fmt_dur(total)}")
         arquivos = r.get("arquivos", {})
         extras = [Path(p).name for k, p in arquivos.items() if k != "saida.wav"]
         if extras:

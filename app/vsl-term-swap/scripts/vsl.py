@@ -1742,6 +1742,52 @@ def _fitlen(x, n):
     return x
 
 
+def _repor_agudos(g, sr, ref, corte):
+    """Repõe a faixa acima de `corte` Hz que o motor de voz não gera.
+
+    O motor local sai em 24 kHz: nada acima de 12 kHz. A voz original tem
+    "ar" ali (medido numa VSL: a fala regravada ficava 16 dB abaixo do
+    original de 12 a 20 kHz, com o mesmo volume no resto) — a frase trocada
+    soa mais fechada/apagada que as vizinhas, que o ouvido lê como "mais
+    baixa". Aqui a faixa logo abaixo do corte (6–12 kHz, onde estão as
+    sibilantes e o sopro) é copiada para cima, na medida exata para a relação
+    agudos/médio-agudos da frase ficar igual à do ORIGINAL daquele trecho.
+    Se o original também não tem agudos, não faz nada.
+    """
+    try:
+        from scipy.signal import stft, istft
+        if len(g) < 8192 or len(ref) < 8192 or corte >= sr/2 - 1500: return g
+        N = 2048
+        f, _, R = stft(ref.astype(np.float32), sr, nperseg=N)
+        f, _, G = stft(g.astype(np.float32), sr, nperseg=N)
+        en = lambda X, m: float((np.abs(X[m])**2).sum()) + 1e-20
+        md = (f >= corte*0.67) & (f < corte*0.97)      # 8–11.6 kHz
+        ag = f >= corte
+        alvo = en(R, ag)/en(R, md)
+        if 10*np.log10(alvo) < -32: return g           # o original não tem "ar"
+        if en(G, ag)/en(G, md) >= alvo*0.7: return g   # já tem (áudio de 44.1 kHz)
+        d0 = int(np.searchsorted(f, corte))
+        s0 = int(np.searchsorted(f, corte*0.5))
+        n = min(len(f) - d0, d0 - s0)
+        if n <= 4: return g
+        fonte = G[s0:s0+n]
+        # queda suave para o topo, como a voz real (-9 dB até o fim da faixa)
+        rampa = (10**(-np.linspace(0, 9, n)/20))[:, None]
+        fonte = fonte*rampa
+        falta_e = max(0.0, alvo*en(G, md) - en(G, ag))
+        ganho = min(1.0, float(np.sqrt(falta_e/(float((np.abs(fonte)**2).sum()) + 1e-20))))
+        Y = G.copy()
+        Y[d0:d0+n] = G[d0:d0+n] + fonte*ganho
+        _, y = istft(Y, sr, nperseg=N)
+        y = y[:len(g)]
+        if len(y) < len(g): y = np.concatenate([y, np.zeros(len(g) - len(y))])
+        return y.astype(np.float32)
+    except Exception:
+        return g
+
+
+_WARP_ULT = []
+
 def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
           gwords=None):
     """Estica `g` para caber em L amostras prendendo as âncoras — sem clicks.
@@ -1759,6 +1805,8 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
       contexto essa borra ficava audível em cada junção;
     - as emendas usam crossfade equal-power de até 15 ms dentro do vão.
     """
+    global _WARP_ULT
+    _WARP_ULT = []          # (velocidade aplicada, amostras do áudio gerado) por trecho
     span = max(L - head - tail, int(0.15*sr))
     head = max(0, min(head, L - span))
     # Teto de esticamento da fala: 1.10x. Quando a janela é bem maior que o
@@ -1782,16 +1830,36 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
         out = np.zeros(L, np.float32)
         if len(g):
             piece = _fitlen(stretch(g, span/len(g)), span)
+            _WARP_ULT.append((span/len(g), len(g)))
             f = max(1, int(0.008*sr)); fe = max(1, int(0.030*sr))
             piece[:f] *= np.linspace(0, 1, f, dtype=np.float32)
             piece[-fe:] *= np.linspace(1, 0, fe, dtype=np.float32)
             out[head:head+span] = piece
         return out
 
+    # Ritmo NATURAL (padrão). Prender CADA palavra no instante original obriga
+    # a fala a acelerar e frear trecho por trecho: medido numa VSL, 56% do
+    # tempo de fala esticado/comprimido mais de 10% e 21% mais de 20% (o
+    # resíduo ia inteiro para o último terço, sem teto) — é o "robotizado
+    # quando mexe na velocidade". Aqui a fala só é amarrada onde o locutor
+    # RESPIRA (palavra depois de pausa de 100 ms+), cada trecho entre pausas
+    # anda num ritmo só, limitado a 0.92–1.10x, e o que sobrar vira pausa um
+    # pouco maior no fim — nunca câmera lenta. VSL_WARP=palavra volta ao
+    # modo antigo (palavra a palavra).
+    natural = os.environ.get("VSL_WARP", "natural") != "palavra"
+    fim_fala = head + span
+    if natural:
+        lo, hi = 0.92, 1.10
+        if gwords and anchors:
+            pos_pausa = [a2 for (w1, a1, b1), (w2, a2, b2) in zip(gwords, gwords[1:])
+                         if a2 - b1 >= 0.10]
+            anchors = [(tg, to) for tg, to in anchors
+                       if any(abs(tg - p) <= 0.03 for p in pos_pausa)]
+
     if not anchors or len(g) < sr//4:
         return render_uniform()
 
-    # ---- mapa alvo: âncoras -> clamp -> resíduo diluído no último terço ----
+    # ---- mapa alvo: âncoras -> clamp -> resíduo ----
     pts = [(0, head)]
     for tg, to in anchors:
         pg, po = int(tg*sr), int(to*sr)
@@ -1800,17 +1868,39 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
         r = min(hi, max(lo, (po - pts[-1][1])/dg if dg else 1.0))
         pts.append((pg, pts[-1][1] + int(dg*r)))
     pts.append((len(g), pts[-1][1] + max(1, len(g) - pts[-1][0])))
-    res = (head + span) - pts[-1][1]
-    k0 = max(1, int(len(pts)*0.66))
-    room = sum(pts[i][0]-pts[i-1][0] for i in range(k0, len(pts)))
-    if room > 0 and res:
-        acc = 0.0; adj = [pts[0]]
-        for i in range(1, len(pts)):
-            if i >= k0: acc += (pts[i][0]-pts[i-1][0])/room*res
-            adj.append((pts[i][0], int(pts[i][1] + acc)))
-        pts = adj
-    pts = [p for p in pts[:-1] if p[0] < len(g) and p[1] < head + span]
-    pts.append((len(g), head + span))
+    if natural:
+        # resíduo repartido por TODOS os trechos, cada um dentro de 0.92–1.10x;
+        # faltou preencher -> a fala termina antes (pausa); passou -> comprime
+        # tudo por igual (único caso em que o teto cede: não pode invadir a
+        # fala original depois da janela)
+        dgs = [pts[i][0] - pts[i-1][0] for i in range(1, len(pts))]
+        rs = [(pts[i][1] - pts[i-1][1])/max(dgs[i-1], 1) for i in range(1, len(pts))]
+        tot = sum(d*r for d, r in zip(dgs, rs))
+        if tot > 0:
+            R = span/tot
+            rs = [min(1.10, max(0.92, r*R)) for r in rs]
+            tot = sum(d*r for d, r in zip(dgs, rs))
+            if tot > span:
+                rs = [r*span/tot for r in rs]; tot = span
+        q = head; novo = [pts[0]]
+        for i, (d, r) in enumerate(zip(dgs, rs), 1):
+            q += d*r
+            novo.append((pts[i][0], int(q)))
+        fim_fala = min(head + span, novo[-1][1])
+        pts = [p for p in novo[:-1] if p[0] < len(g) and p[1] < fim_fala]
+        pts.append((len(g), fim_fala))
+    else:
+        res = (head + span) - pts[-1][1]
+        k0 = max(1, int(len(pts)*0.66))
+        room = sum(pts[i][0]-pts[i-1][0] for i in range(k0, len(pts)))
+        if room > 0 and res:
+            acc = 0.0; adj = [pts[0]]
+            for i in range(1, len(pts)):
+                if i >= k0: acc += (pts[i][0]-pts[i-1][0])/room*res
+                adj.append((pts[i][0], int(pts[i][1] + acc)))
+            pts = adj
+        pts = [p for p in pts[:-1] if p[0] < len(g) and p[1] < head + span]
+        pts.append((len(g), head + span))
     if len(pts) < 2:
         return render_uniform()
     Pm = np.array([p for p, _ in pts], dtype=np.float64)
@@ -1844,6 +1934,7 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
         want = q1 - q0
         if want <= 0: continue
         ratio = want/max(b-a, 1)
+        _WARP_ULT.append((ratio, b-a))
         cl = min(CTX, a); cr = min(CTX, len(g)-b)
         st = stretch(g[a-cl:b+cr], ratio)
         ofs = int(round(cl*ratio))
@@ -1861,7 +1952,7 @@ def _warp(g, sr, anchors, L, stretch, head=0, tail=0, lo=0.78, hi=1.28,
     # fim da fala: fade para o silêncio em vez de corte seco (8 ms ainda soava seco).
     # Se o TTS terminou o arquivo com a palavra ainda soando (cauda cortada pelo
     # próprio gerador), o fade vira um decaimento natural de 90 ms.
-    e = min(head+span, L)
+    e = min(fim_fala, L)
     h20 = max(1, int(0.020*sr))
     pk = float(np.abs(out[:e]).max()) + 1e-9 if e > 0 else 1.0
     tail_db = 20*np.log10(np.sqrt((out[max(0, e-h20):e]**2).mean()) / pk + 1e-12) if e > h20 else -99
@@ -1945,6 +2036,14 @@ def cmd_generate(a):
         # adiantados): regrava, para a frase ganhar a voz do próprio trecho.
         if fa_disponivel() and not os.path.exists(p + ".fa"):
             return False
+        # a janela da frase mudou de tamanho desde a gravação (tempo corrigido,
+        # plano refeito): o áudio foi feito para outra duração
+        try:
+            d0 = float(open(p + ".dur").read())
+            if abs((u["end"] - u["start"]) - d0) > 0.06*max(d0, 0.5):
+                return False
+        except Exception:
+            pass
         # Ficou com palavra faltando na rodada anterior: antes isso contava
         # como pronta e a rodada seguinte apagava o generate_problemas.json,
         # liberando o splice com a fala comida em silêncio.
@@ -2073,6 +2172,7 @@ def cmd_generate(a):
             continue
         best = None
         clean = []          # candidatos sem palavra faltando: (score, t, path, gw)
+        ajuste = None       # duração a pedir na próxima tentativa (ver abaixo)
         alvo_emb = eus.get((u["a"], u["b"]))
         for t in range(tries):
             # Folga de duração só a partir da 3ª tentativa. Dar tempo extra de
@@ -2089,6 +2189,12 @@ def cmd_generate(a):
             slack = (1.0, 1.0, 1.08, 1.15, 1.22, 1.30, 1.40, 1.50)[min(t, 7)]
             want = max(base, min(max(u.get("dur_tts", base), base*slack),
                                  base*slack)) if t else base
+            # Duração corrigida pela medida da tentativa anterior: se a fala
+            # saiu 8% mais curta (ou longa) que a janela, a próxima pede a
+            # diferença. Fala que já nasce do tamanho certo não precisa ser
+            # esticada na emenda — esticar é o que deixa a voz artificial.
+            if ajuste is not None:
+                want = ajuste
             # local nas duas primeiras tentativas; se o modelo tropeçar com ela
             # (engolir palavra), as seguintes voltam para a referência global
             ref, rtext, rdur = ref_l if (ref_l and t < 2) else ref_g
@@ -2122,23 +2228,36 @@ def cmd_generate(a):
                 xg, srg = sf.read(tmp)
                 sim = _cos(_emb_audio(xg, srg), alvo_emb)
                 spdur = (gw[-1][2] - gw[0][1]) if gw else 0.0
-                fit = 1.0 - min(0.5, abs(spdur/max(base, 0.1) - 1.0))
-                score = 0.7*(sim if sim is not None else 0.5) + 0.3*fit
+                desvio = abs(spdur/max(base, 0.1) - 1.0)
+                # encaixe pesa mais: voz varia 0.01-0.03 entre candidatos, e
+                # 10% de desvio de duração já é esticamento audível
+                fit = 1.0 - min(1.0, 3.0*desvio)
+                score = 0.6*(sim if sim is not None else 0.5) + 0.4*fit
                 cpath = out + f".c{t}.wav"
                 shutil.copyfile(tmp, cpath)
-                clean.append((score, t, cpath, gw, sim))
-                if len(clean) >= max(1, int(getattr(a, "best", 2))): break
+                clean.append((score, t, cpath, gw, sim, desvio))
+                if spdur > 0.3 and desvio > 0.04:
+                    ajuste = min(1.30*base, max(0.85*base, want*base/spdur))
+                else:
+                    ajuste = None
+                nbest = max(1, int(getattr(a, "best", 2)))
+                melhor = min(c[5] for c in clean)
+                # para com N candidatos limpos; um a mais (no máximo) quando
+                # nenhum encaixa dentro de 6%
+                if len(clean) >= nbest and (melhor <= 0.06 or len(clean) >= nbest + 1):
+                    break
         if clean:
             clean.sort(key=lambda c: -c[0])
-            sc, tv, cpath, gwv, simv = clean[0]
+            sc, tv, cpath, gwv, simv, desv = clean[0]
             shutil.copyfile(cpath, out)
             json.dump(gwv, open(out + ".words.json", "w"))
             best = (tv, [])
             if len(clean) > 1:
                 print(f"      {len(clean)} candidatos — escolhido seed {tv+1}ª "
-                      f"(voz {simv if simv is not None else 0:.2f}, nota {sc:.2f})")
-        for _, _, cpath, _, _ in clean:
-            if os.path.exists(cpath): os.remove(cpath)
+                      f"(voz {simv if simv is not None else 0:.2f}, duração a {desv*100:.0f}% "
+                      f"da janela, nota {sc:.2f})")
+        for c in clean:
+            if os.path.exists(c[2]): os.remove(c[2])
         if os.path.exists(tmp): os.remove(tmp)
         # texto ao lado do áudio, para o retomar saber que este .wav é DESTE
         # texto (ver _fresco). Só quando o arquivo foi realmente escrito.
@@ -2149,6 +2268,7 @@ def cmd_generate(a):
             # voz REAL usada (o roteador pode ter reatribuído) e áudio novo =
             # acabamento de voz anterior não vale mais
             open(out + ".spk", "w", encoding="utf-8").write(u["speaker"])
+            open(out + ".dur", "w").write(f"{u['end'] - u['start']:.3f}")
             for ext in (".hg", ".local.wav", ".local.words.json"):
                 if os.path.exists(out + ext): os.remove(out + ext)
             fp = out + ".faltou.json"
@@ -2549,6 +2669,8 @@ def cmd_splice(a):
             from math import gcd as _gcd
             _k = _gcd(int(SR), int(gsr))
             g = resample_poly(g24.astype(np.float32), int(SR)//_k, int(gsr)//_k).astype(np.float32)
+            if gsr < SR and os.environ.get("VSL_AGUDOS", "1") != "0":
+                g = _repor_agudos(g, SR, mono[int(u["start"]*SR):int(u["end"]*SR)], gsr/2)
         # O F5 preenche duração sobrando com BALBUCIO — ruído vocal acima do
         # limiar do trim(). Auditado: um jato de 135 ms a -7 dB depois da
         # última palavra, ouvido como sílaba fantasma ("and") ou como trecho
@@ -2753,7 +2875,11 @@ def cmd_splice(a):
                 gc[-xf1:] = gc[-xf1:]*(1-w1) + oc[-xf1:]*w1
             if ch is not None: out[i0:i1, ch] = gc
             else: out[i0:i1] = gc
+        _vt = sum(n for _, n in _WARP_ULT) or 1
         stats.append({"a": u["a"], "b": u["b"], "ratio": float(ratio),
+                      "vel_min": round(min([r for r, _ in _WARP_ULT] or [1.0]), 3),
+                      "vel_max": round(max([r for r, _ in _WARP_ULT] or [1.0]), 3),
+                      "fora10": round(sum(n for r, n in _WARP_ULT if abs(r-1) > 0.10)/_vt, 3),
                       "ancoras": len(anch), "i0": i0/SR, "i1": i1/SR,
                       "bordas": fonte,
                       "xf0_ms": xf0/SR*1000, "xf1_ms": xf1/SR*1000})
@@ -2859,6 +2985,7 @@ def cmd_verify(a):
 
     # --- auditorias embutidas (sem ASR extra: reúsam verify.srt e words_all) ---
     duplas = []; vozes = []
+    conf_n = 0; conf_ruins = []
     st_path = wd(a.work, "splice_stats.json")
     wa_path = wd(a.work, "words_all.json")
     if os.path.exists(st_path) and os.path.exists(wa_path):
@@ -2921,11 +3048,46 @@ def cmd_verify(a):
             # o nome NOVO aparece em frases vizinhas (que não estão no esperado,
             # feito do original) e o transcritor o escreve pelo som ("gel"):
             # bigrama só de palavras do termo novo não é repetição
-            sus += [" ".join(bgm) for bgm, n in bo.items() if n >= 2 and n > bg.get(bgm, 0)
-                    and not all(w in PAR for w in bgm)
-                    and not all(_som(w) in _novos for w in bgm)]
+            # Só com VSL_AUDIT_BIGRAMA=1: o verify.srt vem de uma leitura do
+            # arquivo INTEIRO, que muda a cada passada e às vezes repete uma
+            # linha sozinha — alarme falso de repetição. A conferência frase a
+            # frase (abaixo) cobre o mesmo caso com uma leitura só do trecho.
+            if os.environ.get("VSL_AUDIT_BIGRAMA") == "1":
+                sus += [" ".join(bgm) for bgm, n in bo.items() if n >= 2 and n > bg.get(bgm, 0)
+                        and not all(w in PAR for w in bgm)
+                        and not all(_som(w) in _novos for w in bgm)]
             if sus:
                 duplas.append((x["i0"], sus[:3]))
+        # Conferência FRASE A FRASE do áudio final: recorta cada janela trocada
+        # (com 1 s de vizinhança), transcreve só aquele trecho e compara com o
+        # texto que devia estar ali. A "similaridade" do arquivo inteiro varia
+        # de uma leitura para outra (96.7% e 87.1% no MESMO tipo de saída,
+        # com "omissões" em trechos que nem foram tocados) — esta não.
+        for x in stats:
+            u = _un.get((x.get("a"), x.get("b")))
+            if not u: continue
+            c0 = max(0, int((x["i0"] - 1.0)*SR)); c1 = min(len(Ym), int((x["i1"] + 1.0)*SR))
+            tmpc = wd(a.work, "_conf.wav")
+            try:
+                sf.write(tmpc, Ym[c0:c1], SR)
+                gwc = _asr_words(tmpc, getattr(a, "lang", "en"))
+            except Exception:
+                continue
+            finally:
+                if os.path.exists(tmpc): os.remove(tmpc)
+            t_ini = x["i0"] - c0/SR - 0.12; t_fim = x["i1"] - c0/SR + 0.12
+            dentro = [w for w, s0, e0 in gwc if t_ini <= (s0 + e0)/2 <= t_fim]
+            falado = u.get("spoken") or u["text"]
+            tudo = " ".join(w for w, _, _ in gwc)
+            # falta: palavra do texto que não está nem na janela nem na vizinhança
+            falta = [w for w in _missing(falado, " ".join(dentro))
+                     if w in _missing(falado, tudo)]
+            # sobra: palavra no MIOLO da janela que o texto não tem (as duas
+            # das pontas podem ser a vizinha original, cortada pela margem)
+            sobra = _missing(" ".join(dentro[1:-1]), falado) if len(dentro) > 4 else []
+            conf_n += 1
+            if falta or sobra:
+                conf_ruins.append((x["i0"], falta, sobra))
         # identidade de voz janela a janela: saída vs voz ORIGINAL no mesmo ponto
         vsrc = wd(a.work, "voice.wav")
         Vm = Ym
@@ -2949,11 +3111,20 @@ def cmd_verify(a):
             print(f"    {t0:8.1f}-{t1:.1f}s  sim {sim}")
     if not duplas and not vozes and os.path.exists(st_path):
         print("  auditorias embutidas: sem frase dobrada, vozes ok em todas as janelas")
+    if conf_n:
+        print(f"  frases conferidas uma a uma: {conf_n - len(conf_ruins)} de {conf_n}")
+        for t0, falta, sobra in conf_ruins[:10]:
+            print(f"    {t0:8.1f}s  falta {falta}  sobra {sobra}")
 
     lines = ["# Verificação\n",
              f"- similaridade com o roteiro: **{sm.ratio()*100:.2f}%**",
              f"- duração: {'idêntica' if len(Y)==len(A) else 'DIFERE'}",
              f"- amostras intactas: {((Ym==Am).sum()/len(Am)*100):.2f}%\n"]
+    if conf_n:
+        lines.insert(1, f"- frases trocadas conferidas uma a uma: "
+                        f"**{conf_n - len(conf_ruins)} de {conf_n}**")
+        for t0, falta, sobra in conf_ruins:
+            lines.insert(2, f"  - {t0:.1f}s: falta {falta}, sobra {sobra}")
     if miss:
         lines.append("## Divergências\n")
         lines.append("Se a região é bit a bit idêntica ao original, é variação do")

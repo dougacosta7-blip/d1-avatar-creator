@@ -128,7 +128,7 @@ EOF
     ok "Aplicativos do usuário: D1 Avatar Creator.app"
   fi
 fi
-echo "v6.7.0" > "$DEST/instalado.txt"
+echo "v6.7.1" > "$DEST/instalado.txt"
 
 # ------------------------------------------------------------ 5. Parte Local
 titulo "5/5" "Parte Local (abas VSL, Legenda e Demucs)"
