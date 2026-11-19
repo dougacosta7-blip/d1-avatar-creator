@@ -2024,6 +2024,18 @@ def cmd_generate(a):
         unidade é regerada quando ele muda.
         """
         p = wd(a.work, f"gen/u_{u['a']}_{u['b']}.wav")
+        # Trecho longo demais gravado por uma versão anterior (sem a trava de
+        # 40 s): o áudio existe, mas é um pedido que o motor não aguenta e sai
+        # com som estranho. Contava como pronto e ia para a emenda. Agora o
+        # arquivo é posto de lado e a frase volta para a fila, onde a trava a
+        # acusa sem gravar.
+        if (u["end"] - u["start"]) > float(os.environ.get("VSL_MAX_FRASE", "40") or 40):
+            if os.path.exists(p):
+                try:
+                    os.replace(p, p + ".longa")
+                except OSError:
+                    pass
+            return False
         if not os.path.exists(p): return False
         t = p + ".txt"
         if not os.path.exists(t): return True   # gerado antes deste controle

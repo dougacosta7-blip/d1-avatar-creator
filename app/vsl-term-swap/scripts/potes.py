@@ -1991,7 +1991,7 @@ def cmd_montar(a):
     os.replace(tmp, a.saida)
     # ---- XML ----
     if a.xml:
-        escrever_xml(P, brolls, pngs, a.work, a.audio, a.xml, Path(a.saida).stem)
+        escrever_xml(P, brolls, pngs, a.work, a.audio, a.xml, Path(a.saida).stem, proj)
     prog(0.97, "conferindo o primeiro e o último quadro de cada trecho")
     bordas = conferir_bordas(video, a.saida, [b for b in brolls if b.get("nome") != "legenda"], FPS)
     for nome, t, oque in bordas:
@@ -2003,9 +2003,71 @@ def cmd_montar(a):
           f"bordas_ruins={len(bordas)}", flush=True)
 
 
-def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
+def _midia_xml(proj, arq):
+    """Arquivo que o XML aponta para este vídeo de pote, com nome ÚNICO.
+    Todo grupo guarda o vídeo como grupos/<G>/vid_1.mp4. O Premiere liga a
+    mídia do XML pelo NOME do arquivo: com 50 "vid_1.mp4" em pastas diferentes
+    a timeline mostrava o mesmo vídeo em todos os trechos. Aqui cada um ganha
+    um atalho (hardlink, sem ocupar espaço) em <projeto>/premiere/G13_vid_1.mp4."""
+    src = Path(arq)
+    if not proj or src.parent.parent.name != "grupos":
+        return str(arq)                              # placa e lettering já têm nome único
+    try:
+        d = Path(proj) / "premiere"
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / f"{src.parent.name}_{src.name}"
+        if dst.exists():
+            if os.path.samefile(src, dst):
+                return str(dst)
+            try:
+                dst.unlink()
+            except OSError:                          # aberto no Premiere: outro nome
+                dst = d / f"{src.parent.name}_{src.stem}_{int(src.stat().st_mtime)}{src.suffix}"
+                if dst.exists():
+                    return str(dst)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        return str(dst)
+    except Exception as e:
+        print(f"  não consegui dar nome próprio a {src.parent.name}/{src.name} ({str(e)[:80]})", flush=True)
+        return str(arq)
+
+
+def _audio_mono(proj, audio):
+    """Áudio que o XML põe na trilha mono: (arquivo, canais, amostras/s).
+    O áudio novo é estéreo de verdade (música diferente em cada lado). Uma
+    trilha mono apontando para ele tocaria só o canal esquerdo; aqui os dois
+    canais são somados num arquivo à parte, <projeto>/premiere/<nome>_mono.wav."""
+    sr, ch = 44100, 2
+    try:
+        r = run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                 "stream=channels,sample_rate", "-of", "json", audio], capture_output=True, text=True)
+        st = json.loads(r.stdout)["streams"][0]
+        sr, ch = int(st["sample_rate"]), int(st["channels"])
+        if ch == 1 or not proj:
+            return audio, ch, sr
+        d = Path(proj) / "premiere"
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / f"{Path(audio).stem}_mono.wav"
+        if not (dst.exists() and dst.stat().st_mtime >= os.path.getmtime(audio)):
+            tmp = dst.with_name("_" + dst.name)
+            if run(["ffmpeg", "-v", "error", "-y", "-i", audio, "-vn", "-ac", "1", "-c:a", "pcm_s24le",
+                    str(tmp)]).returncode != 0:
+                raise RuntimeError("o ffmpeg não gravou o arquivo mono")
+            os.replace(tmp, dst)
+        return str(dst), 1, sr
+    except Exception as e:
+        print(f"  áudio mono para o XML não saiu ({str(e)[:80]}): a trilha usa o canal 1 do áudio original",
+              flush=True)
+        return audio, ch, sr
+
+
+def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome, proj=None):
     """Premiere (xmeml v4): V1 original cortado nas trocas de fala, V2 b-rolls, V3 legendas novas,
-    A1/A2 áudio novo; trocas de fala em rosa com marcadores."""
+    A1 áudio novo numa trilha só, mono (pedido do usuário: antes eram duas
+    trilhas, A1 e A2, uma para cada canal); trocas de fala em rosa com marcadores."""
     import urllib.parse
     from xml.sax.saxutils import escape
     FPS = int(round(P["fps"])); VW, VH = P["w"], P["h"]; video = P["video"]
@@ -2030,6 +2092,7 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
 
     def url(p):
         return "file://localhost/" + urllib.parse.quote(os.path.abspath(p).replace("\\", "/"), safe="/:")
+    audio, canais, sr_a = _audio_mono(proj, audio)
     rate = f"<rate><timebase>{FPS}</timebase><ntsc>FALSE</ntsc></rate>"
     vchar = (f"<samplecharacteristics>{rate}<width>{VW}</width><height>{VH}</height><anamorphic>FALSE</anamorphic>"
              "<pixelaspectratio>square</pixelaspectratio><fielddominance>none</fielddominance></samplecharacteristics>")
@@ -2045,7 +2108,7 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
         links = "".join(
             f"<link><linkclipref>{kk}{c or ''}-{idx}</linkclipref><mediatype>{'video' if kk == 'v' else 'audio'}</mediatype>"
             f"<trackindex>{ti}</trackindex><clipindex>{idx + 1}</clipindex>" + ("<groupindex>1</groupindex>" if kk == "a" else "") + "</link>"
-            for kk, c, ti in (("v", None, 1), ("a", 1, 1), ("a", 2, 2)))
+            for kk, c, ti in (("v", None, 1), ("a", 1, 1)))
         body = (f'<clipitem id="{cid}"><name>{escape(nm)}</name><enabled>TRUE</enabled><duration>{TOTAL}</duration>{rate}'
                 f"<start>{a_}</start><end>{b_}</end><in>{a_}</in><out>{b_}</out>")
         if kind == "v":
@@ -2055,24 +2118,24 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
         else:
             body += ('<file id="file-a"/>' if (idx or ch != 1) else
                      f'<file id="file-a"><name>{escape(os.path.basename(audio))}</name><pathurl>{url(audio)}</pathurl>{rate}'
-                     f"<duration>{TOTAL}</duration><media><audio><samplecharacteristics><depth>24</depth><samplerate>44100</samplerate>"
-                     "</samplecharacteristics><channelcount>2</channelcount></audio></media></file>")
+                     f"<duration>{TOTAL}</duration><media><audio><samplecharacteristics><depth>24</depth><samplerate>{sr_a}</samplerate>"
+                     f"</samplecharacteristics><channelcount>{canais}</channelcount></audio></media></file>")
             body += f"<sourcetrack><mediatype>audio</mediatype><trackindex>{ch}</trackindex></sourcetrack>"
         return body + links + f"<labels><label2>{lb}</label2></labels></clipitem>"
     v1 = "".join(clip("v", i, a_, b_, nm, lb) for i, ((a_, b_, _), (nm, lb)) in enumerate(zip(pieces, nomes)))
     a1 = "".join(clip("a", i, a_, b_, nm, lb, 1) for i, ((a_, b_, _), (nm, lb)) in enumerate(zip(pieces, nomes)))
-    a2 = "".join(clip("a", i, a_, b_, nm, lb, 2) for i, ((a_, b_, _), (nm, lb)) in enumerate(zip(pieces, nomes)))
     v2, seen, emit = "", {}, set()
     for i, br in enumerate(brolls):
         f0, f1 = int(round(br["t0"] * FPS)), int(round(br["t1"] * FPS))
         fd = int(math.floor(_dur(br["file"]) * FPS)); s0 = int(round(br.get("ss", 0) * FPS))
         f1 = min(f1, f0 + fd - s0)
-        fid = seen.setdefault(br["file"], f"file-b{len(seen)}")
+        arq = _midia_xml(proj, br["file"])
+        fid = seen.setdefault(arq, f"file-b{len(seen)}")
         if fid in emit:
             fx = f'<file id="{fid}"/>'
         else:
             emit.add(fid)
-            fx = (f'<file id="{fid}"><name>{escape(os.path.basename(br["file"]))}</name><pathurl>{url(br["file"])}</pathurl>{rate}'
+            fx = (f'<file id="{fid}"><name>{escape(os.path.basename(arq))}</name><pathurl>{url(arq)}</pathurl>{rate}'
                   f"<duration>{fd}</duration><media><video>{vchar}</video></media></file>")
         v2 += (f'<clipitem id="b-{i}"><name>{escape(br.get("rotulo") or ("POTE " + br["nome"]))}</name><enabled>TRUE</enabled><duration>{fd}</duration>{rate}'
                f"<start>{f0}</start><end>{f1}</end><in>{s0}</in><out>{s0 + f1 - f0}</out>{fx}"
@@ -2097,10 +2160,9 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
            f"<timecode>{rate}<string>00:00:00:00</string><frame>0</frame>"
            f"<displayformat>NDF</displayformat></timecode>{markers}<media><video><format>{vchar}</format>"
            f"<track>{v1}</track><track>{v2}</track><track>{v3}</track></video>"
-           "<audio><numOutputChannels>2</numOutputChannels><format><samplecharacteristics><depth>24</depth>"
-           "<samplerate>44100</samplerate></samplecharacteristics></format>"
-           f"<track>{a1}<outputchannelindex>1</outputchannelindex></track>"
-           f"<track>{a2}<outputchannelindex>2</outputchannelindex></track></audio></media></sequence></xmeml>\n")
+           "<audio><numOutputChannels>1</numOutputChannels><format><samplecharacteristics><depth>24</depth>"
+           f"<samplerate>{sr_a}</samplerate></samplecharacteristics></format>"
+           f"<track>{a1}<outputchannelindex>1</outputchannelindex></track></audio></media></sequence></xmeml>\n")
     Path(out_xml).write_text(xml, encoding="utf-8")
 
 
