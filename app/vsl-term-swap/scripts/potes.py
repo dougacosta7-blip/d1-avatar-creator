@@ -18,7 +18,9 @@ HERE = Path(__file__).resolve().parent
 FFMPEG_DIR = HERE.parent / "ffmpeg-win" / "bin"
 if FFMPEG_DIR.exists():
     os.environ["PATH"] = str(FFMPEG_DIR) + os.pathsep + os.environ.get("PATH", "")
-NOWIN = 0x08000000 if os.name == "nt" else 0       # sem janela de console
+# sem janela de console e em prioridade abaixo do normal: várias leituras de
+# vídeo 1080p ao mesmo tempo chegaram a travar o computador do usuário
+NOWIN = (0x08000000 | 0x00004000) if os.name == "nt" else 0
 
 
 def prog(f, txt):
@@ -60,6 +62,673 @@ def frames(video, fps, w, h, ss=None, t=None):
     finally:
         p.stdout.close()
         p.wait()
+
+
+def cortes_exatos(video, fps, tempos, passo=0.1, on_prog=None):
+    """Quadro EXATO de cada corte de cena.
+
+    A busca dos cortes lê o vídeo a 10 quadros/s: num vídeo de 30 fps o corte
+    achado pode estar até 2 quadros antes ou depois do verdadeiro, e o b-roll
+    do pote novo entrava/saía fora do lugar — 1 ou 2 quadros do pote ANTIGO
+    escapando na borda da cena. Aqui cada corte é reaberto na taxa nativa: lê
+    os quadros de (t - passo) até t e fica com o par de quadros vizinhos que
+    mais muda. Devolve, na ordem de `tempos`, o índice do PRIMEIRO quadro do
+    plano novo.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    w, h = 48, 86
+
+    def um(tc):
+        k_hi = int(round(tc * fps))
+        ka = max(0, int(math.floor((tc - passo) * fps)) - 1)
+        kb = k_hi + 1
+        n = kb - ka + 1
+        try:
+            q = _ler_quadros(video, ka, n, fps, w, h)
+        except Exception:
+            return k_hi
+        if len(q) < 3:
+            return k_hi
+        d = np.abs(q[1:] - q[:-1]).mean(axis=(1, 2))
+        j = int(np.argmax(d))
+        if d[j] < 6.0:                      # sem corte seco ali (fusão lenta): fica o estimado
+            return k_hi
+        return ka + j + 1
+
+    out = [None] * len(tempos)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for i, k in enumerate(ex.map(um, tempos)):
+            out[i] = k
+            if on_prog and i % 20 == 0:
+                on_prog(i / max(1, len(tempos)))
+    return out
+
+
+def garantir_cortes_exatos(proj, P=None):
+    """Projeto antigo (cortes a 10/s): acerta as bordas dos planos no quadro."""
+    proj = Path(proj)
+    P = P or load_json(proj / "planos.json")
+    if not P or P.get("exato"):
+        return P
+    fps = float(P["fps"]); pl = P["planos"]
+    ks = cortes_exatos(P["video"], fps, [p["t0"] for p in pl[1:]],
+                       on_prog=lambda f: prog(0.02 + 0.05 * f, "acertando os cortes no quadro"))
+    ks = [0] + ks
+    total = int(round(P["dur"] * fps))
+    for i, p in enumerate(pl):
+        f0 = ks[i]; f1 = ks[i + 1] if i + 1 < len(pl) else total
+        if f1 <= f0:                        # nunca inverte nem zera um plano
+            f1 = f0 + 1
+            if i + 1 < len(pl): ks[i + 1] = f1
+        p["f0"], p["f1"] = int(f0), int(f1)
+        p["t0"], p["t1"] = round(f0 / fps, 5), round(f1 / fps, 5)
+    P["exato"] = True
+    save_json(proj / "planos.json", P)
+    return P
+
+
+def _ler_quadros(video, k0, n, fps, w=64, h=114):
+    """n quadros a partir do índice k0, pequenos e em cinza (n, h, w).
+
+    A busca por tempo do ffmpeg ("-ss") devolve o quadro ANTERIOR em arquivos
+    com quadros B (medido: exata no original, 1 quadro atrasada no MP4 que o
+    próprio app gera). Por isso a busca só aproxima (meio segundo antes) e os
+    quadros são escolhidos pelo carimbo de tempo original, mantido com
+    -copyts: quadro k = o que tem tempo entre (k-0.5)/fps e (k+0.5)/fps."""
+    k0 = max(0, int(k0))
+    ini = max(0.0, (k0 - 15) / fps)
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{ini:.5f}", "-copyts", "-i", video,
+           "-vf", f"select='between(t,{(k0 - 0.5) / fps:.6f},{(k0 + n - 0.5) / fps:.6f})',"
+                  f"scale={w}:{h}:flags=area,format=gray",
+           "-fps_mode", "passthrough", "-frames:v", str(n), "-f", "rawvideo", "-"]
+    buf = run(cmd, capture_output=True).stdout
+    m = len(buf) // (w * h)
+    return np.frombuffer(buf[:m * w * h], np.uint8).reshape(m, h, w).astype(np.float32)
+
+
+def conferir_bordas(original, saida, brolls, fps):
+    """Confere, no vídeo PRONTO, o primeiro e o último quadro de cada trecho de
+    pote novo e os dois quadros de fora. Dentro do trecho o quadro tem de ser
+    diferente do original (b-roll no ar); fora, igual (b-roll não invadiu o
+    vizinho). Devolve [(nome, tempo, problema)]."""
+    from concurrent.futures import ThreadPoolExecutor
+    faixas = [(int(round(x["t0"] * fps)), int(round(x["t1"] * fps))) for x in brolls]
+    coberto = lambda k: any(a <= k < c for a, c in faixas)     # quadro dentro de OUTRO b-roll
+
+    def um(b):
+        f0, f1 = int(round(b["t0"] * fps)), int(round(b["t1"] * fps))
+        prob = []
+        try:
+            for k0, rot in ((f0 - 1, "começo"), (f1 - 1, "fim")):
+                if k0 < 0:
+                    continue
+                o = _ler_quadros(original, k0, 2, fps); y = _ler_quadros(saida, k0, 2, fps)
+                if len(o) < 2 or len(y) < 2:
+                    continue
+                corte = slice(0, int(o.shape[1] * 0.6))          # sem a faixa da legenda
+                d = [float(np.abs(o[i][corte] - y[i][corte]).mean()) for i in (0, 1)]
+                dentro, fora = (d[1], d[0]) if rot == "começo" else (d[0], d[1])
+                if dentro < 1.2:
+                    prob.append((b["nome"], (f0 if rot == "começo" else f1 - 1) / fps,
+                                 f"pote antigo no {rot} do trecho"))
+                if fora > 6.0 and rot == "começo" and f0 > 0 and not coberto(f0 - 1):
+                    prob.append((b["nome"], (f0 - 1) / fps, "b-roll entrou 1 quadro antes do corte"))
+                if fora > 6.0 and rot == "fim" and not coberto(f1):
+                    prob.append((b["nome"], f1 / fps, "b-roll passou 1 quadro do corte"))
+        except Exception:
+            pass
+        return prob
+
+    out = []
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for r in ex.map(um, brolls):
+            out += r
+    return out
+
+
+# --------------------------------------------------------------------------
+# lettering animado: o texto gráfico da cena original volta por cima do b-roll
+# --------------------------------------------------------------------------
+def _quadros_cheios(video, k0, n, fps, w, h):
+    """Gera n quadros RGB (h, w, 3) a partir do índice k0, na resolução pedida."""
+    k0 = max(0, int(k0))
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, (k0 - 15) / fps):.5f}", "-copyts", "-i", video,
+           "-vf", f"select='between(t,{(k0 - 0.5) / fps:.6f},{(k0 + n - 0.5) / fps:.6f})',"
+                  f"scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int", "-fps_mode", "passthrough", "-frames:v", str(n),
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, creationflags=NOWIN)
+    tam = w * h * 3
+    try:
+        while True:
+            buf = pr.stdout.read(tam)
+            if len(buf) < tam:
+                break
+            yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+    finally:
+        pr.stdout.close(); pr.wait()
+
+
+_COR = {}
+
+
+def cor_do_video(ref):
+    """Argumentos do ffmpeg para gravar quadros RGB com a MESMA cor do vídeo `ref`.
+
+    Os quadros são lidos em RGB pela matriz do vídeo (BT.709 nos vídeos HD) e,
+    sem isto, eram gravados de volta pela matriz padrão (BT.601): a placa que
+    apaga a legenda e o trecho com lettering ficavam com um leve desvio de tom
+    em relação ao resto do vídeo — dava para ver a emenda."""
+    ref = str(ref)
+    if ref not in _COR:
+        esp = faixa = ""
+        try:
+            r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                     "stream=color_space,color_range", "-of", "json", ref], capture_output=True, text=True)
+            st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+            esp, faixa = st.get("color_space") or "", st.get("color_range") or ""
+        except Exception:
+            pass
+        fx = "pc" if faixa in ("pc", "jpeg", "full") else "tv"
+        if esp == "bt709":
+            _COR[ref] = (f"scale=out_color_matrix=bt709:out_range={fx}:flags=accurate_rnd+full_chroma_int",
+                         ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                          "-color_range", fx])
+        else:
+            _COR[ref] = (f"scale=out_color_matrix=bt601:out_range={fx}:flags=accurate_rnd+full_chroma_int", ["-color_range", fx])
+    return _COR[ref]
+
+
+def _gravador(tmp, W, H, fps_f, ref):
+    """ffmpeg que recebe quadros RGB pela entrada e grava um clipe com a cor de `ref`."""
+    vf, marcas = cor_do_video(ref)
+    return subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{W}x{H}", "-r", fps_f, "-i", "-", "-vf", vf + ",format=yuv420p",
+                             "-c:v", "libx264", "-crf", "14", "-preset", "fast", *marcas, tmp],
+                            stdin=subprocess.PIPE, creationflags=NOWIN)
+
+
+def _hsv(rgb):
+    """(h 0-1, s 0-1, v 0-1) de um array RGB uint8 (..., 3)."""
+    x = rgb.astype(np.float32) / 255.0
+    mx = x.max(-1); mn = x.min(-1); d = mx - mn
+    v = mx; s_ = np.where(mx > 1e-6, d / np.maximum(mx, 1e-6), 0)
+    r, g, b = x[..., 0], x[..., 1], x[..., 2]
+    hh = np.zeros_like(mx)
+    m = d > 1e-6
+    rm = m & (mx == r); gm = m & (mx == g) & ~rm; bm = m & ~rm & ~gm
+    hh[rm] = ((g - b)[rm] / d[rm]) % 6
+    hh[gm] = (b - r)[gm] / d[gm] + 2
+    hh[bm] = (r - g)[bm] / d[bm] + 4
+    return hh / 6.0, s_, v
+
+
+def cor_do_lettering(quadro, caixa):
+    """Cor chapada das letras dentro da caixa (x0, y0, x1, y1): o grupo de cor
+    viva (ou branco) mais frequente. Devolve (r, g, b) ou None."""
+    x0, y0, x1, y1 = [int(v) for v in caixa]
+    rec = quadro[max(0, y0):y1, max(0, x0):x1]
+    if rec.size == 0:
+        return None
+    px = rec.reshape(-1, 3)
+    hh, ss, vv = _hsv(px)
+    vivos = (ss > 0.55) & (vv > 0.55)
+    if vivos.mean() >= 0.06:
+        hist = np.bincount((hh[vivos] * 36).astype(int) % 36, minlength=36)
+        k = int(np.argmax(hist))
+        sel = vivos & (np.abs(((hh * 36 - k + 18) % 36) - 18) <= 1.5)
+        if sel.sum() >= 30:
+            return tuple(int(v) for v in np.median(px[sel], axis=0))
+    brancos = (ss < 0.18) & (vv > 0.86)
+    if brancos.mean() >= 0.08:
+        return tuple(int(v) for v in np.median(px[brancos], axis=0))
+    return None
+
+
+def _nucleo(quadro, cor, regiao, tol):
+    """Recorte da região e o mapa 0..1 dos pixels na cor das letras."""
+    H, W = quadro.shape[:2]
+    x0, y0, x1, y1 = [int(v) for v in regiao]
+    x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(W, x1), min(H, y1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    rec = quadro[y0:y1, x0:x1].astype(np.float32)
+    dist = np.sqrt(((rec - np.array(cor, np.float32)) ** 2).sum(-1))
+    return (x0, y0, x1, y1), rec, np.clip((tol * 1.35 - dist) / (tol * 0.35), 0, 1)
+
+
+def largura_contorno(quadro, cor, regiao, tol=62):
+    """Largura do contorno escuro das letras, em fração da altura do texto
+    (0 = letra sem contorno). Mede anel por anel em volta das letras até o
+    anel deixar de ser escuro."""
+    from PIL import Image, ImageFilter
+    r = _nucleo(quadro, cor, regiao, tol)
+    if r is None:
+        return 0.0
+    _, rec, nuc = r
+    duro = nuc > 0.5
+    if duro.sum() < 200:
+        return 0.0
+    ys = np.where(duro.any(1))[0]
+    alt = max(8, int(ys.max() - ys.min() + 1))
+    escuro = rec.max(-1) < 80
+    ant = duro.copy(); im = Image.fromarray(duro.astype(np.uint8) * 255)
+    larg = 0
+    for k in range(1, max(6, int(alt * 0.12)) + 1):
+        im = im.filter(ImageFilter.MaxFilter(3))
+        cur = np.asarray(im) > 0
+        anel = cur & ~ant
+        if anel.sum() < 30:
+            break
+        # o 1º anel é a transição letra/contorno (cor intermediária): não decide
+        if k >= 2 and escuro[anel].mean() < 0.55:
+            break
+        if k >= 2:
+            larg = k
+        ant = cur
+    if larg < 2:
+        return 0.0
+    return larg / alt
+
+
+def mascara_lettering(quadro, cor, regiao, tol=62, contorno_rel=0.0):
+    """Alfa (0..1, h x w) do lettering no quadro: as letras (pixels na cor
+    delas) e, quando há contorno, o conjunto letra + contorno INTEIRO — pegar
+    só os pixels escuros deixava a transição letra/contorno de fora e o
+    contorno saía fino e serrilhado."""
+    from PIL import Image, ImageFilter
+    H, W = quadro.shape[:2]
+    alfa = np.zeros((H, W), np.float32)
+    r = _nucleo(quadro, cor, regiao, tol)
+    if r is None:
+        return alfa
+    (x0, y0, x1, y1), rec, nuc = r
+    duro = nuc > 0.5
+    if duro.sum() < 40:                                    # nada de letra neste quadro
+        return alfa
+    a = nuc
+    if contorno_rel > 0:
+        ys = np.where(duro.any(1))[0]
+        alt = int(ys.max() - ys.min() + 1)
+        k = int(round(contorno_rel * alt)) + 1             # acompanha o tamanho na animação
+        if k >= 1:
+            cheio = np.asarray(Image.fromarray(duro.astype(np.uint8) * 255).filter(
+                ImageFilter.MaxFilter(2 * min(k, 40) + 1)), np.float32) / 255.0
+            a = np.maximum(a, cheio)
+    a = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.8)),
+                   np.float32) / 255.0
+    alfa[y0:y1, x0:x1] = np.maximum(a, nuc)
+    return alfa
+
+
+def achar_lettering(quadros_amostra, texto):
+    """Onde está o lettering `texto` nos quadros de amostra.
+
+    Devolve {"camadas": [{"cor", "cont"}], "regiao", "caixas", "quadros"} ou
+    None. Um lettering pode ter MAIS DE UMA cor ("$33" verde + "PER BOTTLE"
+    branco): cada cor é uma camada. Antes a cor era a mediana de todas as
+    caixas — verde com branco dava um cinza-esverdeado que não existia na tela
+    e o lettering saía vazio."""
+    import re as _re, difflib
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception:
+        return None
+    ocr = RapidOCR()
+    alvo = _re.sub(r"[^a-z0-9$%]", "", texto.lower())
+    if not alvo:
+        return None
+    achados = []                                           # (quadro, caixa, cor)
+    for qi, q in enumerate(quadros_amostra):
+        res, _ = ocr(q[:, :, ::-1])
+        for box, txt, conf in (res or []):
+            t = _re.sub(r"[^a-z0-9$%]", "", txt.lower())
+            if not t:
+                continue
+            if t in alvo or alvo in t or difflib.SequenceMatcher(None, t, alvo).ratio() >= 0.7:
+                xs = [p_[0] for p_ in box]; ys = [p_[1] for p_ in box]
+                cx = (min(xs), min(ys), max(xs), max(ys))
+                c = cor_do_lettering(q, cx)
+                if c is not None:
+                    achados.append((qi, cx, c))
+    if not achados:
+        return None
+    grupos = []                                            # cores parecidas = a mesma camada
+    for qi, cx, c in achados:
+        for g in grupos:
+            if np.sqrt(((np.array(g["cores"]).mean(0) - np.array(c)) ** 2).sum()) < 80:
+                g["cores"].append(c); g["caixas"].append(cx); g["onde"].append(qi)
+                break
+        else:
+            grupos.append({"cores": [c], "caixas": [cx], "onde": [qi]})
+    H, W = quadros_amostra[0].shape[:2]
+    caixas = [cx for _, cx, _ in achados]
+    x0 = min(c[0] for c in caixas); y0 = min(c[1] for c in caixas)
+    x1 = max(c[2] for c in caixas); y1 = max(c[3] for c in caixas)
+    # folga: para os lados e para cima, o brilho e o contorno; para baixo, o que
+    # costuma vir junto do texto (setas, sublinhado, risco)
+    mx, ma, mb = (x1 - x0) * 0.25, (y1 - y0) * 0.35, (y1 - y0) * 1.0
+    regiao = (max(0, x0 - mx), max(0, y0 - ma), min(W, x1 + mx), min(H, y1 + mb))
+    camadas = []
+    for g in grupos:
+        cor = tuple(int(v) for v in np.median(np.array(g["cores"]), axis=0))
+        cont = float(np.median([largura_contorno(quadros_amostra[qi], cor, regiao) for qi in sorted(set(g["onde"]))]))
+        camadas.append({"cor": cor, "cont": cont})
+    return {"camadas": camadas, "regiao": regiao, "caixas": caixas, "quadros": sorted({qi for qi, _, _ in achados})}
+
+
+def _chave_larga(quadro, cor):
+    """0..1: pixels da FAMÍLIA da cor do lettering, com folga grande — só é
+    usada dentro do molde do lettering, onde não há o que confundir. Pega o
+    lettering no meio da animação de entrada (borrado, meio transparente,
+    amarelado por um clarão)."""
+    h, s_, v = _hsv(quadro)
+    ch, cs, cv_ = _hsv(np.array(cor, np.uint8).reshape(1, 1, 3))
+    ch, cs, cv_ = float(ch[0, 0]), float(cs[0, 0]), float(cv_[0, 0])
+    if cs < 0.25:                                          # branco/cinza claro
+        return np.clip((v - 0.62) / 0.2, 0, 1) * np.clip((0.42 - s_) / 0.2, 0, 1)
+    dh = np.abs(((h - ch + 0.5) % 1.0) - 0.5)
+    return np.clip((0.15 - dh) / 0.05, 0, 1) * np.clip((s_ - 0.25) / 0.2, 0, 1) * np.clip((v - 0.35) / 0.2, 0, 1)
+
+
+def _molde_lettering(amostra, ach):
+    """Forma do lettering parado (0..1, por camada), tirada dos quadros em que
+    o OCR leu o texto: união dos quadros, só os pedaços encostados no texto."""
+    import cv2
+    H, W = amostra[0].shape[:2]
+    cx0 = min(c[0] for c in ach["caixas"]); cy0 = min(c[1] for c in ach["caixas"])
+    cx1 = max(c[2] for c in ach["caixas"]); cy1 = max(c[3] for c in ach["caixas"])
+    alt = max(8.0, float(np.median([c[3] - c[1] for c in ach["caixas"]])))
+    perto = np.zeros((H, W), np.uint8)                      # o texto com folga: o que encosta nele é do lettering
+    g = int(alt * 0.45)
+    for c in ach["caixas"]:
+        perto[max(0, int(c[1]) - g):int(c[3]) + g, max(0, int(c[0]) - g):int(c[2]) + g] = 1
+    moldes = []
+    for cam in ach["camadas"]:
+        m = np.zeros((H, W), np.float32)
+        for qi in ach["quadros"]:
+            m = np.maximum(m, mascara_lettering(amostra[qi], cam["cor"], ach["regiao"], contorno_rel=cam["cont"]))
+        duro = (m > 0.5).astype(np.uint8)
+        n, rot, est, _ = cv2.connectedComponentsWithStats(duro, connectivity=8)
+        fica = np.zeros(n, bool)
+        for k in range(1, n):
+            x, y, w, h, area = est[k]
+            if area < 30:
+                continue
+            if perto[y:y + h, x:x + w][rot[y:y + h, x:x + w] == k].any():
+                fica[k] = True
+        m = m * fica[rot]
+        moldes.append(m)
+    centro = ((cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0)
+    return moldes, centro
+
+
+ESCALAS_LET = [round(1.07 ** k, 4) for k in range(-20, 21)]      # 0,26x a 3,9x
+
+
+def _escala_do_quadro(chaves_p, moldes_p, centro_p, candidatas):
+    """Em que tamanho o lettering está neste quadro (1 = parado; maior ou menor
+    = animação de entrada/saída) e quão bem o molde explica o que se vê.
+    Devolve (nota 0..1, escala)."""
+    import cv2
+    h, w = moldes_p[0].shape
+    melhor = (0.0, 1.0)
+    for e in candidatas:
+        M = np.float32([[e, 0, centro_p[0] * (1 - e)], [0, e, centro_p[1] * (1 - e)]])
+        inter = uni = 0.0
+        for K, T in zip(chaves_p, moldes_p):
+            Te = T if e == 1.0 else cv2.warpAffine(T, M, (w, h), flags=cv2.INTER_LINEAR)
+            if Te.sum() < 12:
+                continue
+            perto = cv2.dilate(Te, np.ones((21, 21), np.uint8)) > 0.3     # anel largo: cor de lettering sobrando em volta = tamanho errado
+            Kp = K * perto
+            inter += float(np.minimum(Kp, Te).sum())
+            uni += float(np.maximum(Kp, Te).sum())
+        nota = inter / uni if uni > 0 else 0.0
+        if e == 1.0:
+            nota *= 1.08                                    # empate: fica parado
+        if nota > melhor[0]:
+            melhor = (nota, e)
+    return melhor
+
+
+def _caminho_do_lettering(chaves, moldes_p, centro_p, limiar=0.20):
+    """Tamanho do lettering em CADA quadro do trecho e se ele está na tela.
+
+    Parte do quadro em que o lettering está mais nítido e parado e anda para
+    trás e para a frente: de um quadro para o vizinho o tamanho só pode mudar
+    até 30%. Sem essa amarra, num quadro difícil (clarão, lettering maior que a
+    tela) a busca caía num tamanho qualquer e saíam pedaços soltos de letra."""
+    n = len(chaves)
+    paradas = [_escala_do_quadro([k.astype(np.float32) / 255.0 for k in chaves[i]], moldes_p, centro_p, [1.0])[0]
+               for i in range(n)]
+    anc = int(np.argmax(paradas))
+    esc = [1.0] * n
+    tem = [False] * n
+    tem[anc] = paradas[anc] >= limiar
+    for passo in (-1, 1):
+        viz = 1.0
+        i = anc + passo
+        while 0 <= i < n:
+            cand = [e for e in ESCALAS_LET if viz / 1.3 <= e <= viz * 1.3]
+            if 1.0 not in cand and viz / 1.3 <= 1.0 <= viz * 1.3:
+                cand.append(1.0)
+            # animação já bem longe do tamanho parado não volta atrás: o lettering que
+            # entra enorme e encolhe era lido "pequeno" no quadro do clarão
+            if viz >= 1.28:
+                cand = [e for e in cand if e >= viz / 1.075]
+            elif viz <= 0.78:
+                cand = [e for e in cand if e <= viz * 1.075]
+            nota, e = _escala_do_quadro([k.astype(np.float32) / 255.0 for k in chaves[i]], moldes_p, centro_p, cand)
+            # fora do tamanho parado (animação) a exigência é maior: melhor o lettering
+            # aparecer 1 quadro depois do que sair em pedaços no tamanho errado
+            if nota >= (limiar if abs(e - 1.0) < 0.02 else max(limiar, 0.32)):
+                esc[i], tem[i], viz = e, True, e
+            else:
+                esc[i] = viz
+            if os.environ.get("VSL_LET_DEBUG"):
+                print(f"   quadro {i}: nota {nota:.2f} escala {e:.2f} -> {'sim' if tem[i] else 'não'}", flush=True)
+            i += passo
+    return esc, tem
+
+
+def _igualar_fundo(b, o, fora, sig_ant):
+    """Deixa o quadro novo com o mesmo tratamento do original naquele quadro:
+    escurecimento, tinta de cor, clarão e desfoque que o editor pôs atrás do
+    lettering. `fora` = onde NÃO há lettering (medida feita só ali)."""
+    import cv2
+    pq = (b.shape[1] // 8, b.shape[0] // 8)
+    bp = cv2.resize(b, pq, interpolation=cv2.INTER_AREA).astype(np.float32)
+    op = cv2.resize(o, pq, interpolation=cv2.INTER_AREA).astype(np.float32)
+    fp = cv2.resize(fora.astype(np.uint8), pq, interpolation=cv2.INTER_NEAREST) > 0
+    if fp.sum() < 200:
+        return b, 0.0, (1.0, 0.0)
+    out = b.astype(np.float32)
+    ganhos = []
+    for c in range(3):
+        pb = np.percentile(bp[..., c][fp], (8, 50, 92)); po = np.percentile(op[..., c][fp], (8, 50, 92))
+        g = float(np.clip((po[2] - po[0] + 2.0) / (pb[2] - pb[0] + 2.0), 0.08, 2.5))
+        out[..., c] = (out[..., c] - pb[1]) * g + po[1]
+        bp[..., c] = (bp[..., c] - pb[1]) * g + po[1]
+        ganhos.append(g)
+    out = np.clip(out, 0, 255)
+    # desfoque: o mesmo nível de detalhe fino do original
+    # longe do lettering: a borda e o brilho das letras contam como "detalhe" e escondem o desfoque
+    fl = cv2.erode(fp.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    if fl.sum() >= 200:
+        fp = fl
+    lo = cv2.Laplacian(op.mean(-1), cv2.CV_32F)[fp].var()
+    lb = cv2.Laplacian(np.clip(bp, 0, 255).mean(-1), cv2.CV_32F)[fp].var()
+    sig = 0.0
+    if lb > 1e-3 and lo < lb * 0.55:
+        gb = np.clip(bp, 0, 255).mean(-1)
+        melhor = (abs(math.log((lb + 1e-3) / (lo + 1e-3))), 0.0)
+        for s_ in (0.6, 1.0, 1.5, 2.2, 3.2, 4.5, 6.5):       # em pixels do quadro 1/8
+            v = cv2.Laplacian(cv2.GaussianBlur(gb, (0, 0), s_), cv2.CV_32F)[fp].var()
+            d = abs(math.log((v + 1e-3) / (lo + 1e-3)))
+            if d < melhor[0]:
+                melhor = (d, s_ * 8.0)
+        sig = melhor[1]
+    if sig_ant is not None:                                 # sem pulo de um quadro para o outro
+        sig = 0.5 * sig + 0.5 * sig_ant
+    if sig >= 8.0:                                          # desfoque forte: em 1/4 fica igual e 10x mais rápido
+        h_, w_ = out.shape[:2]
+        peq = cv2.resize(out, (w_ // 4, h_ // 4), interpolation=cv2.INTER_AREA)
+        out = cv2.resize(cv2.GaussianBlur(peq, (0, 0), sig / 4.0), (w_, h_), interpolation=cv2.INTER_LINEAR)
+    elif sig >= 2.0:
+        out = cv2.GaussianBlur(out, (0, 0), sig)
+    return out.astype(np.uint8), sig, (float(np.mean(ganhos)), 0.0)
+
+
+def compor_lettering(video, fps, f0, f1, broll, ss, W, H, texto, saida):
+    """Clipe pronto do trecho [f0, f1): o b-roll com o lettering ORIGINAL por
+    cima, quadro a quadro, e o fundo com o mesmo tratamento do original.
+
+    - As letras vêm do próprio vídeo original (cor, brilho, borrão de
+      movimento), recortadas pelo MOLDE do lettering parado, ampliado ou
+      reduzido para o tamanho em que ele está em cada quadro da animação. Fora
+      do molde nada do vídeo original passa — o pote antigo não volta.
+    - O fundo novo recebe o escurecimento, a tinta e o desfoque que o editor
+      pôs atrás do lettering no original, medidos quadro a quadro.
+    Devolve True se compôs."""
+    import cv2
+    nq = f1 - f0
+    idx = sorted({f0 + int(nq * q) for q in (0.3, 0.5, 0.7, 0.85, 0.95)})
+    amostra = []
+    for k in idx:
+        amostra += list(_quadros_cheios(video, k, 1, fps, W, H))
+    if not amostra:
+        return False
+    ach = achar_lettering(amostra, texto)
+    if ach is None:
+        return False
+    moldes, centro = _molde_lettering(amostra, ach)
+    if sum(float((m > 0.5).sum()) for m in moldes) < 200:
+        return False
+    R = 4                                                   # a busca do tamanho é feita em 1/4
+    pq = (W // R, H // R)
+    moldes_p = [cv2.resize(m, pq, interpolation=cv2.INTER_AREA) for m in moldes]
+    centro_p = (centro[0] / R, centro[1] / R)
+    k_d = max(3, int(0.006 * H))
+    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k_d + 1,) * 2)
+    k_f = max(5, int(0.012 * H))
+    fecha = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k_f + 1,) * 2)
+    moldes_d = [cv2.dilate(m, nucleo) for m in moldes]      # molde com folga, no tamanho parado
+    # 1ª passada (quadros pequenos): onde está a cor do lettering em cada quadro
+    chaves = []
+    for op in _quadros_cheios(video, f0, nq, fps, pq[0], pq[1]):
+        chaves.append([(_chave_larga(op, cam["cor"]) * 255).astype(np.uint8) for cam in ach["camadas"]])
+    if not chaves:
+        return False
+    esc_q, tem_q = _caminho_do_lettering(chaves, moldes_p, centro_p)
+    del chaves
+    # 2ª passada: compõe
+    d = nq / fps
+    cd = _dur(broll) - 0.05 - ss
+    fps_f = "30000/1001" if abs(fps - 29.97) < 0.01 else f"{fps:g}"
+    vf = f"fps={fps_f},scale={W}:{H}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1"
+    if d > cd:
+        vf = f"setpts=(PTS-STARTPTS)*{(d + 2 / fps) / cd:.5f}," + vf
+    lei = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{ss:.3f}", "-i", broll, "-vf", vf,
+                            "-frames:v", str(nq + 2), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOWIN)
+    Path(saida).parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(saida) + ".tmp.mp4"
+    esc = _gravador(tmp, W, H, fps_f, broll)
+    tam = W * H * 3
+    ult = ult2 = None; usados = 0; sig_ant = None
+    try:
+        for i, o in enumerate(_quadros_cheios(video, f0, nq, fps, W, H)):
+            buf = lei.stdout.read(tam)
+            b = np.frombuffer(buf, np.uint8).reshape(H, W, 3) if len(buf) == tam else ult
+            if b is None:
+                break
+            ult = b
+            alfa = np.zeros((H, W), np.float32)
+            if i < len(tem_q) and tem_q[i]:
+                e = esc_q[i]
+                parado = abs(e - 1.0) < 0.02
+                M = np.float32([[e, 0, centro[0] * (1 - e)], [0, e, centro[1] * (1 - e)]])
+                for cam, md, m0 in zip(ach["camadas"], moldes_d, moldes):
+                    if parado:
+                        a = mascara_lettering(o, cam["cor"], ach["regiao"], contorno_rel=cam["cont"])
+                        a = a * np.clip(md * 2.0, 0, 1)
+                        # falha estreita no meio da letra (um brilho que passa): fecha, só dentro da letra
+                        a = np.maximum(a, cv2.morphologyEx(a, cv2.MORPH_CLOSE, fecha) * (m0 > 0.5))
+                        # letra com a cor alterada por um clarão/tinta: vale a família da cor, dentro da letra
+                        a = np.maximum(a, _chave_larga(o, cam["cor"]) * (m0 > 0.5))
+                    else:
+                        T = cv2.warpAffine(md, M, (W, H), flags=cv2.INTER_LINEAR)
+                        a = _chave_larga(o, cam["cor"]) * np.clip(T * 2.0, 0, 1)
+                    alfa = np.maximum(alfa, a)
+            fora = cv2.dilate(alfa, nucleo) < 0.04
+            b2, sig_ant, _ = _igualar_fundo(b, o, fora, sig_ant)
+            if alfa.max() > 0:
+                a3 = alfa[..., None]
+                b2 = (b2.astype(np.float32) * (1 - a3) + o.astype(np.float32) * a3).astype(np.uint8)
+                usados += 1
+            esc.stdin.write(b2.tobytes())
+            ult2 = b2
+        if ult2 is not None:                        # 2 quadros de folga no fim (a montagem corta)
+            esc.stdin.write(ult2.tobytes()); esc.stdin.write(ult2.tobytes())
+    finally:
+        try: esc.stdin.close()
+        except Exception: pass
+        esc.wait(); lei.stdout.close(); lei.wait()
+    if usados == 0 or not os.path.exists(tmp):
+        try: os.remove(tmp)
+        except OSError: pass
+        return False
+    os.replace(tmp, saida)
+    return True
+
+
+def compor_placa(video, fps, f0, f1, caixa, W, H, contorno, saida):
+    """Clipe do trecho [f0, f1) com a legenda ANTIGA apagada letra por letra.
+
+    Antes a legenda antiga era coberta com um retângulo desfocado (ou com a
+    legenda nova simplesmente por cima): dava para ver a mancha. Aqui cada
+    quadro tem só os pixels das letras (preenchimento + contorno + sombra)
+    reconstruídos a partir da vizinhança — o fundo em volta fica intacto — e a
+    legenda nova entra por cima de um quadro limpo."""
+    import cv2
+    x0, y0, x1, y1 = [int(v) for v in caixa]
+    x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(W, x1), min(H, y1)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return False
+    nq = f1 - f0
+    # letra -> letra + contorno + sombra. Com folga curta (contorno + 6 px)
+    # sobrava o "fantasma" escuro do contorno e da sombra em vídeo de 1440 px.
+    k = int(max(8, contorno * 1.5 + 0.009 * H))
+    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    Path(saida).parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(saida) + ".tmp.mp4"
+    fps_f = "30000/1001" if abs(fps - 29.97) < 0.01 else f"{fps:g}"
+    esc = _gravador(tmp, W, H, fps_f, video)
+    feitos, ult = 0, None
+    try:
+        for o in _quadros_cheios(video, f0, nq, fps, W, H):
+            q = o.copy()
+            rec = q[y0:y1, x0:x1]
+            mk = _so_letra(rec).astype(np.uint8) * 255
+            if mk.any():
+                mk = cv2.dilate(mk, nucleo)
+                rec[:] = cv2.inpaint(np.ascontiguousarray(rec[:, :, ::-1]), mk, 6,
+                                     cv2.INPAINT_TELEA)[:, :, ::-1]
+                feitos += 1
+            ult = q
+            esc.stdin.write(q.tobytes())
+        if ult is not None:
+            esc.stdin.write(ult.tobytes()); esc.stdin.write(ult.tobytes())
+    finally:
+        try: esc.stdin.close()
+        except Exception: pass
+        esc.wait()
+    if feitos == 0 or not os.path.exists(tmp):
+        try: os.remove(tmp)
+        except OSError: pass
+        return False
+    os.replace(tmp, saida)
+    return True
 
 
 def save_json(path, obj):
@@ -149,7 +818,7 @@ def cmd_detectar(a):
     sw = 54; sh = int(round(sw * H / W / 2)) * 2
     dw = dino.larg; dh = int(round(dw * H / W / 14)) * 14
     prog(0.02, f"modelo na {'placa de vídeo' if dino.dev == 'cuda' else 'CPU'}")
-    prev = None; dif = []; frac = []; minis = []; notas = []
+    prev = None; dif = []; frac = []; minis = []; notas = []; desv = []
     lote_img, lote_idx = [], []
 
     def flush():
@@ -173,6 +842,7 @@ def cmd_detectar(a):
             dif.append(0.0); frac.append(0.0)
         prev = small
         g = small.mean(axis=2)
+        desv.append(float(g.std()))
         g = (g - g.mean()) / (g.std() + 1e-6)
         minis.append(g.astype(np.float16))
         if i % 5 == 2:
@@ -185,11 +855,31 @@ def cmd_detectar(a):
     n = len(minis)
 
     # cortes: muita área mudando de uma vez (legenda sozinha não muda 40% do quadro)
-    cortes = [0]
+    # Corte FALSO: um lettering grande entrando na tela ("$300" de meia tela)
+    # muda mais de 40% do quadro e era lido como troca de cena. A mesma cena
+    # virava dois planos e dois grupos (um deles de 0,17 s), cada um com um
+    # vídeo novo diferente — a cena "pulava" no meio. Num corte de verdade o
+    # quadro inteiro muda; num lettering que entra, mais da metade dos pontos
+    # continua igual. Quadro liso (preto ou branco de uma passagem) não serve
+    # de comparação: ali o corte vale. A conferência é feita NA HORA de aceitar
+    # o corte — feita depois, o corte falso (o borrão de uma passagem) segurava
+    # a vaga e o corte de verdade, um quadro adiante, nunca era visto.
+    def falso(i):
+        if desv[i - 1] < 8 or desv[i] < 8:
+            return False
+        a_, b_ = minis[i - 1].astype(np.float32), minis[i].astype(np.float32)
+        return float((np.abs(a_ - b_) < 0.35).mean()) >= 0.5
+
+    cortes = [0]; n_falsos = 0
     for i in range(1, n):
         if frac[i] > 0.40 and dif[i] > 18 and i - cortes[-1] >= 2:
+            if falso(i):
+                n_falsos += 1
+                continue
             cortes.append(i)
     cortes.append(n)
+    if n_falsos:
+        print(f"  {n_falsos} mudança(s) de lettering dentro da mesma cena: não viraram corte", flush=True)
     nota_q = dict(notas)
     planos = []
     for k in range(len(cortes) - 1):
@@ -209,6 +899,33 @@ def cmd_detectar(a):
     for p in planos:
         p["pote"] = bool(p["nota"] >= lim)
         p["z"] = round((p["nota"] - base) / mad, 2)
+
+    # Lasca: 2 a 10 quadros de passagem (o borrão do zoom) colados numa cena de
+    # pote. Sozinha virava um grupo próprio — uma imagem e um vídeo novos para
+    # 0,1 s — ou ficava sem vídeo, com o pote antigo aparecendo por uns quadros.
+    # Ela entra na cena de pote vizinha: o vídeo novo cobre a passagem também.
+    def lasca(p):
+        return p["t1"] - p["t0"] < 0.4
+    n_lascas = 0; mexeu = True
+    while mexeu:
+        mexeu = False
+        for i, p in enumerate(planos):
+            if not (p["pote"] and lasca(p)):
+                continue
+            prox = planos[i + 1] if i + 1 < len(planos) else None
+            ant = planos[i - 1] if i else None
+            if prox is not None and prox["pote"] and not lasca(prox):
+                prox["t0"] = p["t0"]
+            elif ant is not None and ant["pote"] and not lasca(ant):
+                ant["t1"] = p["t1"]
+            else:
+                continue
+            del planos[i]; n_lascas += 1; mexeu = True
+            break
+    if n_lascas:
+        for k, p in enumerate(planos):
+            p["id"] = k
+        print(f"  {n_lascas} trecho(s) de passagem juntado(s) à cena de pote vizinha", flush=True)
 
     # planos repetidos (a mesma filmagem usada de novo): agrupa os marcados
     def assin(p):
@@ -246,8 +963,11 @@ def cmd_detectar(a):
         p["mini"] = f"miniaturas/p{p['id']:04d}.jpg"
         run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", a.video, "-frames:v", "1",
              "-vf", "scale=216:-2", "-q:v", "4", str(proj / p["mini"])])
-    save_json(proj / "planos.json", {"video": a.video, "w": W, "h": H, "fps": info["fps"],
-                                     "dur": DUR, "limiar": round(lim, 4), "planos": planos})
+    P = {"video": a.video, "w": W, "h": H, "fps": info["fps"],
+         "dur": DUR, "limiar": round(lim, 4), "planos": planos}
+    save_json(proj / "planos.json", P)
+    prog(0.97, "acertando os cortes no quadro")
+    garantir_cortes_exatos(proj, P)
     print(f"OK planos={len(planos)} marcados={sum(p['pote'] for p in planos)} "
           f"grupos={len(nomes)}", flush=True)
 
@@ -426,6 +1146,65 @@ def detectar_blocos(video, W, H, dur, prog_ini=0.0, prog_fim=0.5):
                     "linhas": [[round(a0 * esc), round(a1 * esc)] for a0, a1 in linhas],
                     "estilo": estilo})
     return out, [round(y0 * esc), round(y1 * esc)]
+
+
+def _ler_faixa(video, k0, n, fps, W, H, y0, y1, sw=360):
+    """n quadros RGB só da faixa da legenda [y0, y1), reduzidos a sw de largura."""
+    k0 = max(0, int(k0))
+    y0 = max(0, int(y0)); y1 = min(H, int(y1))
+    sh = max(2, int(round((y1 - y0) * sw / W / 2)) * 2)
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, (k0 - 15) / fps):.5f}", "-copyts", "-i", video,
+           "-vf", f"select='between(t,{(k0 - 0.5) / fps:.6f},{(k0 + n - 0.5) / fps:.6f})',"
+                  f"crop={W}:{y1 - y0}:0:{y0},scale={sw}:{sh}:flags=area",
+           "-fps_mode", "passthrough", "-frames:v", str(n), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    buf = run(cmd, capture_output=True).stdout
+    m = len(buf) // (sw * sh * 3)
+    return np.frombuffer(buf[:m * sw * sh * 3], np.uint8).reshape(m, sh, sw, 3)
+
+
+def blocos_no_quadro(video, fps, W, H, blocos, faixa, on_prog=None):
+    """Acerta o início e o fim de cada bloco de legenda no quadro exato.
+
+    Os blocos são achados a 5 quadros/s: a troca de uma legenda pela outra
+    pode estar até 5 quadros (num vídeo de 30 fps) antes do instante anotado.
+    A legenda nova entrava atrasada e a placa que apaga a antiga começava
+    depois dela — a legenda ANTIGA aparecia por alguns quadros. Aqui cada
+    fronteira é reaberta na taxa nativa: fica o par de quadros vizinhos em
+    que o desenho das letras mais muda."""
+    from concurrent.futures import ThreadPoolExecutor
+    PASSO = 0.2
+    y0, y1 = faixa
+    tempos = sorted({round(b["t0"], 2) for b in blocos} | {round(b["t1"], 2) for b in blocos})
+
+    def um(tb):
+        k_hi = int(round(tb * fps))
+        ka = max(0, int(math.floor((tb - PASSO) * fps)) - 1)
+        n = k_hi + 1 - ka + 1
+        try:
+            q = _ler_faixa(video, ka, n, fps, W, H, y0, y1)
+        except Exception:
+            return k_hi
+        if len(q) < 3:
+            return k_hi
+        ms = [mascara_texto(f) for f in q]
+        d = [int((ms[i + 1] ^ ms[i]).sum()) for i in range(len(ms) - 1)]
+        j = int(np.argmax(d))
+        if d[j] < 40:                       # nada mudou ali: fica o estimado
+            return k_hi
+        return ka + j + 1
+
+    exato = {}
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for i, (tb, k) in enumerate(zip(tempos, ex.map(um, tempos))):
+            exato[tb] = k
+            if on_prog and i % 40 == 0:
+                on_prog(i / max(1, len(tempos)))
+    for b in blocos:
+        f0, f1 = exato[round(b["t0"], 2)], exato[round(b["t1"], 2)]
+        if f1 <= f0:
+            f1 = f0 + 1
+        b["t0"], b["t1"] = round(f0 / fps, 5), round(f1 / fps, 5)
+    return blocos
 
 
 def _medida_linha(nome, tam):
@@ -809,11 +1588,16 @@ def cmd_legendas(a):
     video, W, H, dur = P["video"], P["w"], P["h"], P["dur"]
     chave = f"{video}|{os.path.getsize(video)}|{os.path.getmtime(video)}"
     cache = load_json(proj / "_blocos.json", {}) or {}
-    if cache.get("chave") == chave:
+    if cache.get("chave") == chave and cache.get("exato") == 1:
         blocos, faixa = cache["blocos"], cache["faixa"]
     else:
-        blocos, faixa = detectar_blocos(video, W, H, dur, 0.0, 0.5)
-        save_json(proj / "_blocos.json", {"chave": chave, "blocos": blocos, "faixa": faixa})
+        if cache.get("chave") == chave:
+            blocos, faixa = cache["blocos"], cache["faixa"]        # análise antiga: só acerta os tempos
+        else:
+            blocos, faixa = detectar_blocos(video, W, H, dur, 0.0, 0.42)
+        blocos = blocos_no_quadro(video, float(P["fps"]), W, H, blocos, faixa,
+                                  on_prog=lambda f: prog(0.42 + 0.08 * f, "acertando as legendas no quadro"))
+        save_json(proj / "_blocos.json", {"chave": chave, "blocos": blocos, "faixa": faixa, "exato": 1})
     blocos = json.loads(json.dumps(blocos))
     prog(0.52, f"{len(blocos)} blocos de legenda")
     jan = []
@@ -968,6 +1752,28 @@ def cmd_previa(a):
 # --------------------------------------------------------------------------
 # montar: vídeo final + XML
 # --------------------------------------------------------------------------
+def codificador(W, H, fps_f):
+    """Codificador H.264 mais rápido que funciona NESTA máquina e NESTE
+    tamanho: o da placa de vídeo (AMD/NVIDIA) quando existe, senão o x264 em
+    modo rápido. A montagem de uma VSL de 15 min levava 12 min só no x264
+    'medium'; o vídeo final é para conferir e subir, o corte fino sai do XML."""
+    testes = (
+        ["h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-qp_b", "22"],
+        ["h264_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "19"],
+    )
+    if os.environ.get("VSL_ENCODER", "") != "x264":
+        for enc in testes:
+            try:
+                r = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=gray:s={W}x{H}:r={fps_f}",
+                         "-frames:v", "6", "-c:v", *enc, "-pix_fmt", "yuv420p", "-f", "null", "-"],
+                        capture_output=True, timeout=40)
+                if r.returncode == 0:
+                    return enc
+            except Exception:
+                pass
+    return ["libx264", "-crf", "18", "-preset", "veryfast"]
+
+
 def _dur(p):
     r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
             capture_output=True, text=True)
@@ -976,7 +1782,7 @@ def _dur(p):
 
 def _plano_montagem(proj):
     """b-rolls finais: cada plano marcado usa o vídeo aprovado do seu grupo."""
-    P = load_json(proj / "planos.json"); G = load_json(proj / "grupos.json", {}) or {}
+    P = garantir_cortes_exatos(proj); G = load_json(proj / "grupos.json", {}) or {}
     brolls, faltam = [], []
     for p in P["planos"]:
         if not p.get("pote"):
@@ -1000,9 +1806,41 @@ def _plano_montagem(proj):
 
 
 def cmd_montar(a):
-    proj = Path(a.proj)
+    proj = Path(a.proj).resolve()
+    a.audio = os.path.abspath(a.audio); a.saida = os.path.abspath(a.saida)
+    if a.xml:
+        a.xml = os.path.abspath(a.xml)
     P, brolls, faltam = _plano_montagem(proj)
     W, H, video = P["w"], P["h"], P["video"]
+    # lettering animado da cena original por cima do b-roll (preço, número, chamada)
+    G_ = load_json(proj / "grupos.json", {}) or {}
+    V_ = load_json(proj / "visao.json", {}) or {}
+
+    def texto_let(b):
+        """Lettering deste trecho: o que foi lido NELE; senão, o do grupo."""
+        for x in (V_.get(b["nome"]) or {}).get("lettering_planos") or []:
+            if x["t0"] < b["t1"] - 0.05 and x["t1"] > b["t0"] + 0.05:
+                return x["texto"]
+        return (G_.get(b["nome"]) or {}).get("lettering") or ""
+    com_let = [b for b in brolls if texto_let(b)]
+    for i, b in enumerate(com_let):
+        prog(0.01 + 0.03 * i / len(com_let), f"lettering da cena {b['nome']}")
+        fps_ = float(P["fps"])
+        f0_, f1_ = int(round(b["t0"] * fps_)), int(round(b["t1"] * fps_))
+        dst = proj / "lettering" / f"{b['nome']}_{f0_}_{f1_}_v2.mp4"
+        try:
+            feito = dst.exists() and dst.stat().st_mtime >= os.path.getmtime(b["file"])
+            if not feito:
+                feito = compor_lettering(video, fps_, f0_, f1_, b["file"], float(b.get("ss", 0)),
+                                         W, H, texto_let(b), dst)
+            if feito:
+                b["file"], b["ss"], b["lettering"] = str(dst), 0.0, True
+                print(f"  lettering “{texto_let(b)}” refeito sobre {b['nome']} "
+                      f"({(f1_ - f0_) / fps_:.1f} s)", flush=True)
+            else:
+                print(f"  lettering de {b['nome']} não foi achado no trecho: ficou sem", flush=True)
+        except Exception as e:
+            print(f"  lettering de {b['nome']} falhou: {str(e)[:120]}", flush=True)
     L = load_json(proj / "legendas.json", {}) or {}
     capdir = proj / "legendas_png"
     if capdir.exists():
@@ -1022,27 +1860,82 @@ def cmd_montar(a):
             m = int(H * 0.01)
             capas.append({"t0": r["t0"], "t1": r["t1"], "box": [max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)],
                           "caixa": b["estilo"]["caixa"]})
+    # legenda antiga FORA das cenas de pote: placa limpa (letras apagadas uma a uma)
+    placas, capas_caixa = [], []
+    fps_ = float(P["fps"])
+    cont_ = int((L.get("estilo") or {}).get("contorno", 6) or 6)
+    for i, c in enumerate(capas):
+        cx = c.get("caixa")
+        if cx and cx.get("tipo") == "solida":
+            capas_caixa.append(c)                    # caixa de cor chapada: repinta a caixa
+            continue
+        f0_, f1_ = int(round(c["t0"] * fps_)), int(round(c["t1"] * fps_))
+        if f1_ <= f0_:
+            continue
+        prog(0.02 + 0.02 * i / max(1, len(capas)), "apagando a legenda antiga letra por letra")
+        dst = proj / "placas" / f"placa_{f0_}_{f1_}.mp4"
+        try:
+            if dst.exists() or compor_placa(video, fps_, f0_, f1_, c["box"], W, H, cont_, dst):
+                placas.append({"file": str(dst), "t0": f0_ / fps_, "t1": f1_ / fps_, "ss": 0.0,
+                               "nome": "legenda", "rotulo": "LEGENDA LIMPA"})
+            else:
+                capas_caixa.append(c)
+        except Exception as e:
+            print(f"  placa de legenda em {c['t0']:.1f}s falhou ({str(e)[:100]}): usando a capa antiga", flush=True)
+            capas_caixa.append(c)
+    n_brolls = len(brolls)
+    brolls = sorted(brolls + placas, key=lambda b: b["t0"])
+    capas = capas_caixa
     tmp = str(Path(a.saida).with_name("_montando_" + Path(a.saida).name))
     # ---- filtro (mesma receita do compose.py usado nas entregas) ----
+    # Caminhos RELATIVOS à pasta do projeto (o ffmpeg roda de dentro dela). Com
+    # caminho completo em cada uma das 150+ legendas o comando passava do
+    # limite do Windows (32 mil caracteres) em pasta de nome comprido e a
+    # montagem morria com "o nome do arquivo ou a extensão é muito grande".
+    def curto(c):
+        try:
+            r = os.path.relpath(c, proj)
+            return r if not r.startswith("..") else c
+        except ValueError:
+            return c
     args = ["ffmpeg", "-v", "error", "-stats", "-y", "-i", video, "-i", a.audio]
     f, n = ["[0:v]setsar=1,format=yuv420p[b0]"], 2
     last = "b0"
+    # Tudo em QUADROS, não em milésimos. Antes o b-roll ligava por tempo
+    # arredondado ("between(t,3.367,...)" para o quadro 101, que está em
+    # 3.36667 s) e começava com o carimbo de tempo igual ao do vídeo-base: em
+    # várias cenas o primeiro quadro saía sem o b-roll — 1 quadro do pote
+    # antigo aparecendo. Agora liga pelo número do quadro, e os quadros do
+    # b-roll ficam meio quadro ANTES dos do vídeo-base (sempre há um pronto).
+    FPS = float(P["fps"])
+    fps_f = "30000/1001" if abs(FPS - 29.97) < 0.01 else ("24000/1001" if abs(FPS - 23.976) < 0.01
+                                                             else f"{FPS:g}")
+    qd = lambda t: int(round(t * FPS))
     for k, b in enumerate(brolls):
-        d = b["t1"] - b["t0"]; ss = b.get("ss", 0.0); cd = _dur(b["file"]) - 0.05 - ss
+        f0, f1 = qd(b["t0"]), qd(b["t1"])
+        nq = max(1, f1 - f0); d = nq / FPS
+        ss = b.get("ss", 0.0); cd = _dur(b["file"]) - 0.05 - ss
+        # Quadro j do trecho no quadro f0+j do vídeo, 4 ms adiantado e em base de
+        # tempo de microssegundos. "Meio quadro antes" (versão anterior) era
+        # arredondado pela base de 1/30 s e o trecho inteiro andava 1 quadro
+        # adiantado: invisível num b-roll, mas a placa de legenda mostrava o
+        # quadro seguinte (medido) e furava o corte de cena.
+        ini = f"settb=AVTB,setpts=(N+{f0})/({fps_f})/TB-0.004/TB"
         if d <= cd:
-            args += ["-ss", f"{ss:.3f}", "-t", f"{d + 0.2:.3f}", "-i", b["file"]]
-            f.append(f"[{n}:v]trim=0:{d:.3f},setpts=PTS-STARTPTS+{b['t0']:.3f}/TB,scale={W}:{H},setsar=1[v{k}]")
+            args += ["-ss", f"{ss:.3f}", "-t", f"{d + 0.5:.3f}", "-i", curto(b["file"])]
+            f.append(f"[{n}:v]fps={fps_f},trim=end_frame={nq + 1},{ini},"
+                     f"scale={W}:{H}:flags=lanczos,setsar=1[v{k}]")
         else:
-            fac = d / cd
-            args += ["-ss", f"{ss:.3f}", "-i", b["file"]]
-            f.append(f"[{n}:v]setpts=(PTS-STARTPTS)*{fac:.5f},fps=30,trim=0:{d:.3f},setpts=PTS-STARTPTS+{b['t0']:.3f}/TB,"
-                     f"scale={W}:{H},setsar=1[v{k}]")
+            fac = (d + 2 / FPS) / cd
+            args += ["-ss", f"{ss:.3f}", "-i", curto(b["file"])]
+            f.append(f"[{n}:v]setpts=(PTS-STARTPTS)*{fac:.5f},fps={fps_f},trim=end_frame={nq + 1},"
+                     f"{ini},scale={W}:{H}:flags=lanczos,setsar=1[v{k}]")
             print(f"  {b['nome']}: trecho de {d:.1f}s maior que o vídeo, desacelerado para {1 / fac:.2f}x", flush=True)
-        f.append(f"[{last}][v{k}]overlay=0:0:eof_action=pass:enable='between(t,{b['t0']:.3f},{b['t1'] - 0.001:.3f})'[o{k}]")
+        f.append(f"[{last}][v{k}]overlay=0:0:eof_action=pass:enable='between(n,{f0},{f1 - 1})'[o{k}]")
         last = f"o{k}"; n += 1
     for k, c in enumerate(capas):
         x0, y0, x1, y1 = c["box"]
-        en = f"enable='between(t,{c['t0']:.3f},{c['t1'] - 0.001:.3f})'"
+        en = f"enable='between(n,{qd(c['t0'])},{qd(c['t1']) - 1})'"
         cx = c.get("caixa")
         if cx and cx["tipo"] == "solida":
             f.append(f"[{last}]drawbox=x={x0}:y={y0}:w={x1 - x0}:h={y1 - y0}:color=0x{cx['cor'][0]:02x}{cx['cor'][1]:02x}{cx['cor'][2]:02x}:t=fill:{en}[d{k}]")
@@ -1062,17 +1955,21 @@ def cmd_montar(a):
             f.append(f"[ms{k}][mp{k}]overlay={x0}:{y0}:{en}[d{k}]")
         last = f"d{k}"
     for k, p in enumerate(pngs):
-        args += ["-i", p["file"]]
+        args += ["-i", curto(p["file"])]
         f.append(f"[{n}:v]format=rgba[i{k}]")
-        f.append(f"[{last}][i{k}]overlay=0:0:eof_action=repeat:enable='between(t,{p['t0']:.3f},{p['t1'] - 0.001:.3f})'[p{k}]")
+        f.append(f"[{last}][i{k}]overlay=0:0:eof_action=repeat:enable='between(n,{qd(p['t0'])},{qd(p['t1']) - 1})'[p{k}]")
         last = f"p{k}"; n += 1
     fs = proj / "_filtro.txt"
     fs.write_text(";\n".join(f), encoding="utf-8")
-    args += ["-/filter_complex", str(fs), "-map", f"[{last}]", "-map", "1:a", "-c:v", "libx264", "-crf", "18",
-             "-preset", "medium", "-pix_fmt", "yuv420p", "-r", f"{round(P['fps'])}", "-c:a", "aac", "-b:a", "320k",
+    enc = codificador(W, H, fps_f)
+    print(f"  codificador: {enc[0]}", flush=True)
+    args += ["-/filter_complex", fs.name, "-map", f"[{last}]", "-map", "1:a", "-c:v", *enc,
+             "-pix_fmt", "yuv420p", "-r", fps_f, "-c:a", "aac", "-b:a", "320k",
              "-shortest", "-movflags", "+faststart", tmp]
-    prog(0.05, f"montando: {len(brolls)} trechos de pote, {len(pngs)} legendas, {len(capas)} capas")
-    p = subprocess.Popen(args, stderr=subprocess.PIPE, text=True, creationflags=NOWIN)
+    prog(0.05, f"montando: {n_brolls} trechos de pote, {len(pngs)} legendas, "
+               f"{len(placas)} legendas antigas apagadas, {len(capas)} capas")
+    print(f"  comando de montagem: {sum(len(x) + 1 for x in args)} caracteres, {n} entradas", flush=True)
+    p = subprocess.Popen(args, stderr=subprocess.PIPE, text=True, creationflags=NOWIN, cwd=str(proj))
     buf = ""
     while True:
         ch = p.stderr.read(1)
@@ -1095,9 +1992,15 @@ def cmd_montar(a):
     # ---- XML ----
     if a.xml:
         escrever_xml(P, brolls, pngs, a.work, a.audio, a.xml, Path(a.saida).stem)
+    prog(0.97, "conferindo o primeiro e o último quadro de cada trecho")
+    bordas = conferir_bordas(video, a.saida, [b for b in brolls if b.get("nome") != "legenda"], FPS)
+    for nome, t, oque in bordas:
+        print(f"  BORDA {nome} em {int(t // 60)}:{t % 60:05.2f}: {oque}", flush=True)
     save_json(proj / "montagem.json", {"saida": a.saida, "xml": a.xml, "brolls": brolls, "legendas": len(pngs),
-                                       "capas": capas, "sem_video": [[p["t0"], p["t1"]] for p in faltam]})
-    print(f"OK montado brolls={len(brolls)} legendas={len(pngs)} capas={len(capas)} sem_video={len(faltam)}", flush=True)
+                                       "capas": capas, "sem_video": [[p["t0"], p["t1"]] for p in faltam],
+                                       "bordas": [[n_, round(t_, 3), o_] for n_, t_, o_ in bordas]})
+    print(f"OK montado brolls={n_brolls} legendas={len(pngs)} placas={len(placas)} capas={len(capas)} sem_video={len(faltam)} "
+          f"bordas_ruins={len(bordas)}", flush=True)
 
 
 def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
@@ -1171,7 +2074,7 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
             emit.add(fid)
             fx = (f'<file id="{fid}"><name>{escape(os.path.basename(br["file"]))}</name><pathurl>{url(br["file"])}</pathurl>{rate}'
                   f"<duration>{fd}</duration><media><video>{vchar}</video></media></file>")
-        v2 += (f'<clipitem id="b-{i}"><name>{escape("POTE " + br["nome"])}</name><enabled>TRUE</enabled><duration>{fd}</duration>{rate}'
+        v2 += (f'<clipitem id="b-{i}"><name>{escape(br.get("rotulo") or ("POTE " + br["nome"]))}</name><enabled>TRUE</enabled><duration>{fd}</duration>{rate}'
                f"<start>{f0}</start><end>{f1}</end><in>{s0}</in><out>{s0 + f1 - f0}</out>{fx}"
                f"<labels><label2>Mango</label2></labels></clipitem>")
     v3 = ""
@@ -1204,7 +2107,7 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome):
 def cmd_quadros(a):
     """Um quadro em resolução cheia por grupo marcado (meio do plano mais longo)."""
     proj = Path(a.proj)
-    P = load_json(proj / "planos.json")
+    P = garantir_cortes_exatos(proj)
     grupos = {}
     for p in P["planos"]:
         if not p.get("pote"):

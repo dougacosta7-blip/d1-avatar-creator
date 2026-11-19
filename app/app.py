@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.7.1"
+APP_VERSION = "6.8.0"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -5203,48 +5203,74 @@ HF_IMG_MODELO_RESERVA = "gpt_image_2_6"
 HF_PRESET_RECUSADO = "24bae836-2c4a-48e0-89b6-49fcc0b21612"
 
 PROMPT_TROCA_POTE = (
-    "Edit the FIRST image (the scene). Replace every supplement bottle, jar or "
-    "box of the old product in the scene with the exact product from the SECOND "
-    "image{desc}. Copy the label artwork, text, colors, cap and container "
-    "proportions from the second image faithfully, with sharp legible text and "
-    "no misspellings. No trace of the old {antigo}label may remain. Also remove "
-    "every burned-in subtitle or caption text from the frame and fill that area "
-    "with the natural continuation of the background. Keep everything else "
-    "identical to the first image: same composition, camera angle, framing, "
-    "number of products, their positions, scale and orientation, same "
-    "background, props, people, hands, lighting, reflections and shadows. Any "
-    "person's face, expression, clothes and hand pose stay exactly the same. "
-    "Any on-screen graphic, phone or screen mockup stays the same, only the "
-    "product artwork inside it changes. Photorealistic, vertical 9:16.")
+    "Edit the FIRST image (the scene). Replace every package of the old "
+    "product (each container or box that carries the old {antigo}label) with "
+    "the exact product from the SECOND image{desc}. Copy the label artwork, "
+    "text, colors, cap and container proportions from the second image "
+    "faithfully, with no misspellings. No trace of the old {antigo}label may "
+    "remain. GEOMETRY IS LOCKED: each new product sits exactly where the old "
+    "one is, with the same height and width on screen, same angle and same "
+    "count. If the old product is small or far away, the new one is just as "
+    "small: never enlarge it, move it or bring it forward to make the label "
+    "readable. Objects that are not the product (honey jars, glasses, lids, "
+    "papers, furniture) are not replaced: do not add, remove, move or resize "
+    "them. Also remove the burned-in video subtitle (the large caption words "
+    "laid over the picture by the editor) and fill that area with the natural "
+    "continuation of the background. Text that physically exists in the scene "
+    "is NOT a subtitle and stays: signatures, handwriting, documents, "
+    "certificates, signs. Keep everything else identical to the first image: "
+    "same composition, camera angle and framing, same background, props, "
+    "people, hands, lighting, reflections and shadows. Any person's face, "
+    "expression, clothes and hand pose stay exactly the same. "
+    "Any on-screen graphic, phone or screen mockup keeps its layout, but the "
+    "product artwork inside it changes and EVERY place where the old product "
+    "name is written (phone or computer screen, chat, website, box, sign, "
+    "paper) must show the new product name{novo} instead, in the same font, "
+    "size, color and position, spelled exactly.{textos}{lettering}{nota} "
+    "Photorealistic, vertical 9:16.")
 
 SUFIXO_VIDEO = (" The bottle(s) stay completely rigid: no wobble, no "
                 "deformation, no morphing; label artwork and text stay sharp and "
                 "identical to the image. Nothing appears or disappears. No text "
                 "overlays. Photorealistic, real-time speed (1x), vertical 9:16.")
 
+# Kling 4.0 em 720p é o padrão (pedido do usuário): 11,25 créditos por 5 s,
+# clipes de 3 a 30 s. 1080p custa 16,25 por 5 s.
+HF_VID_MODELO = "kling4_0"
+HF_VID_PARAMS = {"mode": "image-to-video", "resolution": "720p"}
+# tipo de cena lido pelo modelo local (visao.py) -> predefinição de vídeo
+TIPO_PARA_CENA = {
+    "pessoa_falando": "Pessoa falando com o pote",
+    "mao_segurando": "Mão segurando o pote",
+    "produto_parado": "Produto parado",
+    "celular_tela": "Celular / tela",
+    "pessoas_geral": "Cena com pessoas (geral)",
+    "esteira_fabrica": "Esteira de fábrica",
+}
+
 # (nome na tela, modelo, parâmetros, prompt) — o que funcionou nas VSLs de pote
 CENAS_VIDEO = {
     "Pessoa falando com o pote": (
-        "kling3_0", {"mode": "pro", "sound": "off"},
+        HF_VID_MODELO, dict(HF_VID_PARAMS),
         "The person keeps the same pose and talks naturally to camera at normal "
         "real-time speed (1x, not slow motion): head movement, blinking, lip "
         "movement. The hand holding the bottle stays steady, label facing "
         "camera, fingers never cover the label. Camera static."),
     "Mão segurando o pote": (
-        "kling3_0", {"mode": "pro", "sound": "off"},
+        HF_VID_MODELO, dict(HF_VID_PARAMS),
         "Very subtle motion: the hand has a tiny natural breathing sway, keeping "
         "exactly the same grip; bottle upright, label facing camera. Camera "
         "locked off."),
     "Produto parado": (
-        "kling3_0", {"mode": "pro", "sound": "off"},
+        HF_VID_MODELO, dict(HF_VID_PARAMS),
         "Product shot. Slow cinematic camera push-in toward the bottles (about "
         "5%) with very subtle parallax. Bottles perfectly still."),
     "Celular / tela": (
-        "kling3_0", {"mode": "pro", "sound": "off"},
+        HF_VID_MODELO, dict(HF_VID_PARAMS),
         "Phone held steady with a tiny natural hand sway. Screen content stays "
         "completely static: no animation, no floating icons, no emojis."),
     "Cena com pessoas (geral)": (
-        "kling3_0", {"mode": "pro", "sound": "off"},
+        HF_VID_MODELO, dict(HF_VID_PARAMS),
         "Natural subtle real-time motion of the people in the scene, same "
         "positions and poses, nobody picks up, opens or moves the products. "
         "Camera nearly static."),
@@ -5389,11 +5415,15 @@ class PotesLocal:
         self.env = env
         self.proc: subprocess.Popen | None = None
         self.cancelado = False
+        self.json = None                # última linha "JSON ..." do script
 
     def rodar(self, args: list[str], on_prog=lambda f, t: None,
-              on_log=lambda l: None) -> str:
-        """Bloqueia até terminar; devolve a linha "OK ..." ou levanta erro."""
-        cmd = [self.env.python, str(self.env.skill / "scripts" / "potes.py"), *args]
+              on_log=lambda l: None, script: str = "potes.py") -> str:
+        """Bloqueia até terminar; devolve a linha "OK ..." ou levanta erro.
+        `script`: potes.py (vídeo/legendas/montagem) ou visao.py (leitura de
+        imagem pelo modelo local)."""
+        self.json = None
+        cmd = [self.env.python, str(self.env.skill / "scripts" / script), *args]
         env = dict(os.environ, PATH=vsl_path(), PYTHONUNBUFFERED="1",
                    PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
         flags = 0x08000000 if WINDOWS else 0
@@ -5411,8 +5441,16 @@ class PotesLocal:
                 except ValueError:
                     pass
                 continue
+            if linha.startswith("JSON "):
+                try:
+                    self.json = json.loads(linha[5:])
+                except ValueError:
+                    pass
+                continue
             if linha.startswith("OK"):
                 ok = linha
+            if "Loading weights" in linha or "it/s]" in linha:
+                continue
             cauda = (cauda + [linha])[-25:]
             on_log(linha)
         rc = self.proc.wait()
@@ -5516,6 +5554,11 @@ class PotesJanela(ctk.CTkToplevel):
         self.hf: Higgsfield | None = None
         self.ocupado = False
         self._imgs = []                 # referências das miniaturas (o Tk solta se não guardar)
+        self._thumbs = {}               # (arquivo, data, tamanho, largura) -> imagem pronta
+        self._cels = {}                 # grade -> {id: (cartão, assinatura)}
+        self._avisos = {}
+        self._vars_cena, self._vars_img, self._vars_vid = {}, {}, {}
+        self._planos_tela, self._cenas_itens = {}, []
         self.title("Trocar o pote no vídeo")
         self.geometry("1060x860")
         self.minsize(900, 600)
@@ -5578,16 +5621,70 @@ class PotesJanela(ctk.CTkToplevel):
                              font=ctk.CTkFont(size=12, weight="bold" if principal else "normal"))
 
     def _thumb(self, caminho, larg=120):
+        """Miniatura pronta para a tela. Abrir o PNG 2K de cada imagem a cada
+        clique era o que travava a janela: aqui cada arquivo vira UMA miniatura
+        pequena em disco (pasta .mini do projeto) e o objeto de imagem fica
+        guardado enquanto o arquivo não mudar."""
         from PIL import Image
+        caminho = str(caminho)
         try:
-            im = Image.open(caminho)
+            st = os.stat(caminho)
+        except OSError:
+            return None
+        chave = (caminho, st.st_mtime_ns, st.st_size, larg)
+        ci = self._thumbs.get(chave)
+        if ci is not None:
+            return ci
+        try:
+            pasta = self.proj / ".mini"
+            pasta.mkdir(exist_ok=True)
+            mini = pasta / (hashlib.md5(repr(chave).encode("utf-8")).hexdigest() + ".jpg")
+            if not mini.exists():
+                im = Image.open(caminho)
+                im.thumbnail((larg * 2, larg * 5))
+                im.convert("RGB").save(mini, "JPEG", quality=86)
+            im = Image.open(mini)
             im.load()
         except Exception:
             return None
-        h = int(im.height * larg / im.width)
+        h = max(1, int(im.height * larg / im.width))
         ci = ctk.CTkImage(light_image=im, dark_image=im, size=(larg, h))
-        self._imgs.append(ci)
+        self._thumbs[chave] = ci
         return ci
+
+    def _grade(self, pai, nome, itens, cols, construir, pad=4):
+        """Desenha uma grade de cartões reaproveitando o que não mudou.
+
+        itens = [(id, assinatura)] na ordem de exibição. Só é (re)construído o
+        cartão cuja assinatura mudou; os outros apenas mudam de posição. Antes,
+        qualquer clique destruía e recriava a grade inteira."""
+        cache = self._cels.setdefault(nome, {})
+        vivos = set()
+        for i, (cid, assin) in enumerate(itens):
+            vivos.add(cid)
+            ent = cache.get(cid)
+            if ent is None or ent[1] != assin:
+                if ent is not None:
+                    ent[0].destroy()
+                cel = ctk.CTkFrame(pai, fg_color=GLASS_2, corner_radius=R_PNL)
+                construir(cel, cid)
+                ent = cache[cid] = (cel, assin)
+            ent[0].grid(row=i // cols, column=i % cols, padx=pad, pady=pad, sticky="n")
+        for cid in list(cache):
+            if cid not in vivos:
+                cache.pop(cid)[0].destroy()
+
+    def _aviso_grade(self, pai, nome, texto):
+        """Linha de aviso no lugar de uma grade vazia ('' = tira o aviso)."""
+        lb = self._avisos.get(nome)
+        if not texto:
+            if lb is not None:
+                lb.grid_remove()
+            return
+        if lb is None:
+            lb = self._avisos[nome] = self._txt(pai, texto)
+        lb.configure(text=texto)
+        lb.grid(row=0, column=0, sticky="w")
 
     def _montar_tela(self):
         # 1. Higgsfield
@@ -5599,6 +5696,24 @@ class PotesJanela(ctk.CTkToplevel):
         self.hf_btn.pack(side="left")
         self.hf_txt = self._txt(lin, "Não conectado.", larg=700)
         self.hf_txt.pack(side="left", padx=12)
+
+        # automático: os mesmos passos de baixo, sem parar para perguntar
+        c, h = self._cartao("★", "Fazer tudo sozinho",
+                            "lê o rótulo, acha as cenas, gera, confere, refaz as legendas e monta")
+        lin = ctk.CTkFrame(c, fg_color="transparent")
+        lin.pack(fill="x", padx=14, pady=(0, 6))
+        self.auto_btn = self._botao(lin, "Fazer tudo automático", self._auto, GREEN, 230)
+        self.auto_btn.configure(text_color=INK, hover_color=GREEN_HOVER,
+                                font=ctk.CTkFont(size=12, weight="bold"))
+        self.auto_btn.pack(side="left")
+        self._txt(lin, "Só precisa da conta Higgsfield (passo 1) e da foto do pote novo (passo 2). "
+                       "Pergunta uma vez o limite de créditos e segue até o vídeo final. Os passos "
+                       "de baixo continuam valendo para fazer à mão ou corrigir depois.",
+                  larg=720).pack(side="left", padx=12)
+        self.auto_info = self._txt(c, "", larg=980)
+        self.auto_info.pack(anchor="w", padx=14, pady=(0, 10))
+        if self.estado.get("auto_relatorio"):
+            self.auto_info.configure(text=self.estado["auto_relatorio"])
 
         # 2. potes
         c, h = self._cartao("2", "Potes", "o novo entra no lugar do antigo")
@@ -5623,7 +5738,7 @@ class PotesJanela(ctk.CTkToplevel):
         self._botao(bl, "Limpar", self._limpar_antigos, GLASS_3, 80).pack(side="left", padx=6)
         lin = ctk.CTkFrame(c, fg_color="transparent")
         lin.pack(fill="x", padx=14, pady=(6, 4))
-        self._txt(lin, "Descrição do rótulo novo (opcional, em inglês ajuda a IA a copiar certo):",
+        self._txt(lin, "Descrição do rótulo novo (o app lê da foto sozinho; pode corrigir):",
                   TXT, 11).pack(anchor="w")
         self.desc = ctk.CTkEntry(lin, height=32, fg_color=GLASS_2, border_color=BORDER,
                                  text_color=TXT, placeholder_text=
@@ -5669,11 +5784,16 @@ class PotesJanela(ctk.CTkToplevel):
         self.img_grade.pack(fill="x", padx=14, pady=(4, 12))
 
         # 5. vídeos
-        c, h = self._cartao("5", "Vídeos", "a partir das imagens aprovadas")
+        c, h = self._cartao("5", "Vídeos", "Kling 4.0 · a partir das imagens aprovadas")
         f = ctk.CTkFrame(c, fg_color="transparent")
         f.pack(fill="x", padx=14, pady=(0, 4))
         self.vid_btn = self._botao(f, "Gerar vídeos", self._gerar_videos, larg=230)
         self.vid_btn.pack(side="left")
+        self.vid_res = ctk.CTkOptionMenu(f, values=["720p", "1080p"], width=90, height=28,
+                                         fg_color=GLASS_3, button_color=GLASS_3, text_color=TXT,
+                                         command=self._mudar_res)
+        self.vid_res.set(self.estado.get("vid_res", "720p"))
+        self.vid_res.pack(side="left", padx=8)
         self.vid_info = self._txt(f, "", larg=650)
         self.vid_info.pack(side="left", padx=10)
         self.vid_grade = ctk.CTkFrame(c, fg_color="transparent", height=4)
@@ -5767,15 +5887,17 @@ class PotesJanela(ctk.CTkToplevel):
         flags = 0x08000000 if WINDOWS else 0
 
         def t():
-            r = subprocess.run([env.python, "-c", "import transformers, rapidocr_onnxruntime"],
+            # o leitor de imagem (Qwen3-VL) precisa de um transformers recente
+            r = subprocess.run([env.python, "-c", "import rapidocr_onnxruntime, accelerate; "
+                                "from transformers import Qwen3VLForConditionalGeneration"],
                                capture_output=True, creationflags=flags)
             if r.returncode == 0:
                 return False
-            self.after(0, lambda: self._msg("Instalando o leitor de legendas e o modelo de "
-                                            "imagem (só na primeira vez, 1 a 3 min)...", AMBER))
-            r = subprocess.run([env.python, "-m", "pip", "install", "-q", "transformers",
-                                "rapidocr-onnxruntime"], capture_output=True, text=True,
-                               creationflags=flags)
+            self.after(0, lambda: self._msg("Instalando o leitor de legendas e de imagem "
+                                            "(só na primeira vez, 1 a 3 min)...", AMBER))
+            r = subprocess.run([env.python, "-m", "pip", "install", "-q", "-U", "transformers",
+                                "rapidocr-onnxruntime", "accelerate"], capture_output=True,
+                               text=True, creationflags=flags)
             if r.returncode != 0:
                 raise RuntimeError("não deu para instalar: " + (r.stderr or r.stdout or "")[-200:])
             return True
@@ -5860,6 +5982,376 @@ class PotesJanela(ctk.CTkToplevel):
         self.estado.pop("pote_novo_id", None)
         self._salvar()
         self._mostrar_potes()
+        self._ler_rotulo()
+
+    # -- leitura por modelo local (visao.py) ---------------------------------
+    def _nomes(self):
+        """(nome antigo, nome novo) da primeira troca preenchida na aba VSL."""
+        for a, b in self.pares or []:
+            if a and b:
+                return a.strip(), b.strip()
+        return "", (self.estado.get("nome_novo") or "").strip()
+
+    def _rotulo_bloq(self):
+        """Lê o rótulo do pote novo (bloqueia; chamar de dentro de uma thread)."""
+        self.local.rodar(["rotulo", "--imagem", self.estado["pote_novo"]],
+                         on_prog=self._prog, script="visao.py")
+        r = self.local.json or {}
+        if r.get("descricao"):
+            self.estado["descricao"] = r["descricao"]
+            self.estado["descricao_auto"] = r["descricao"]
+        if r.get("nome"):
+            self.estado["nome_novo"] = r["nome"]
+        self._salvar()
+        return r
+
+    def _ler_rotulo(self):
+        def fim(r):
+            if r.get("descricao"):
+                self.desc.delete(0, "end")
+                self.desc.insert(0, r["descricao"])
+                self._msg(f"Rótulo lido: {r.get('nome') or 'produto novo'}. Confira a descrição.", GREEN)
+            else:
+                self._msg("Não consegui ler o rótulo: escreva a descrição à mão, se quiser.", AMBER)
+        self._em_fundo(self._rotulo_bloq, fim, "Lendo o rótulo do pote novo (modelo local)...")
+
+    def _adotar_quadros(self):
+        """Depois do `quadros`: grupos novos entram, os já feitos são mantidos."""
+        Q = self._ler("quadros.json", {}) or {}
+        novos = {}
+        for g, q in Q.items():
+            velho = self.grupos.get(g, {})
+            if velho.get("quadro") == q["quadro"] and abs(velho.get("t", -1) - q["t"]) < 0.01:
+                novos[g] = dict(velho, **q)            # mantém imagem/vídeo já feitos
+            else:
+                novos[g] = dict(q, cena=CENA_PADRAO)
+        self.grupos = novos
+        self._salvar()
+        return novos
+
+    def _cenas_bloq(self):
+        """Lê cada cena com o modelo local: tipo (define o prompt do vídeo),
+        textos da tela com o nome antigo e lettering gráfico. Bloqueia."""
+        antigo, novo = self._nomes()
+        if not antigo:
+            return 0
+        args = ["cenas", "--proj", str(self.proj), "--antigo", antigo, "--novo", novo]
+        ref = next((x for x in self.estado.get("antigos", []) if os.path.exists(x)), "")
+        if ref:
+            args += ["--ref", ref]            # com o print do pote antigo o leitor diz se o produto aparece
+        self.local.rodar(args, on_prog=self._prog, script="visao.py")
+        return self._adotar_visao()
+
+    def _adotar_visao(self):
+        V = self._ler("visao.json", {}) or {}
+        n = 0
+        for g, d in self.grupos.items():
+            v = V.get(g)
+            if not v:
+                continue
+            cena = TIPO_PARA_CENA.get(v.get("tipo") or "")
+            if not cena:
+                cena = "Cena com pessoas (geral)" if (v.get("pessoas") or 0) else "Produto parado"
+            d["cena_auto"] = cena
+            if not d.get("cena_manual"):
+                d["cena"] = cena
+            d["trocas_texto"] = v.get("trocas") or []
+            d["lettering"] = v.get("lettering") or ""
+            d["sem_produto"] = v.get("produto") is False
+            n += 1
+        self._salvar()
+        return n
+
+    def _conferir_bloq(self, alvo, videos=False):
+        """Confere imagens (ou vídeos) geradas com o modelo local e marca
+        aprovado/reprovado com o motivo. Bloqueia. Devolve os reprovados."""
+        antigo, novo = self._nomes()
+        if not alvo:
+            return []
+        args = ["conferir", "--proj", str(self.proj), "--antigo", antigo or "-", "--novo", novo or "-",
+                "--grupos", ",".join(alvo)]
+        if videos:
+            args.append("--videos")
+        self._salvar()
+        self.local.rodar(args, on_prog=self._prog, script="visao.py")
+        C = self._ler("conferencia_videos.json" if videos else "conferencia.json", {}) or {}
+        ruins = []
+        for g in alvo:
+            c, d = C.get(g), self.grupos.get(g)
+            if not c or d is None:
+                continue
+            motivos = c.get("motivos") or []
+            graves = [m for m in motivos if not m.startswith("defeito")]
+            leves = [m for m in motivos if m.startswith("defeito")]
+            ok = not graves
+            if graves:
+                nota = "reprovada pela conferência: " + "; ".join(graves)[:160]
+            elif leves:
+                nota = "aprovada, mas olhe: " + "; ".join(leves)[:160]
+            else:
+                nota = ""
+            if videos:
+                d["aprovado"], d["vid_nota"] = ok, nota
+            else:
+                d["img_ok"], d["img_nota"] = ok, nota
+                if not ok:
+                    d["aprovado"] = False
+            if not ok:
+                ruins.append(g)
+        self._salvar()
+        return ruins
+
+    def _mudar_res(self, v):
+        self.estado["vid_res"] = v
+        self._salvar()
+        self._desenhar_videos()
+
+    # -- modo automático --------------------------------------------------------
+    def _auto(self):
+        """Todos os passos em sequência, sem parar para perguntar: o modelo local
+        lê o rótulo e as cenas e confere o que o Higgsfield gera. Os passos
+        manuais continuam na tela para corrigir o que ficar de fora."""
+        if self.ocupado:
+            self._msg("Espere a etapa atual terminar.", AMBER)
+            return
+        if not self._precisa_hf():
+            return
+        if not (self.estado.get("pote_novo") and os.path.exists(self.estado["pote_novo"])):
+            self._msg("Escolha a foto do pote novo (passo 2).", RED)
+            return
+        antigo, novo = self._nomes()
+        if not antigo or not novo:
+            self._msg("Preencha na aba VSL a troca de nome (antigo → novo): o automático usa os "
+                      "dois nomes para achar e conferir tudo.", RED)
+            return
+        from tkinter import simpledialog
+        teto = simpledialog.askinteger(
+            "Fazer tudo automático",
+            "Limite de créditos do Higgsfield para esta VSL.\n\n"
+            "Se a estimativa passar disso, o app para ANTES de gastar e avisa.\n"
+            "Referência: imagem ≈ 6,5 créditos por cena; vídeo Kling 4.0 720p ≈ 11 a cada 5 s.",
+            initialvalue=int(self.app.cfg.get("potes_teto", 1500)), minvalue=50, maxvalue=200000,
+            parent=self)
+        if not teto:
+            return
+        self.app.cfg["potes_teto"] = int(teto)
+        save_cfg(self.app.cfg)
+        self.estado["descricao"] = self.desc.get().strip()
+        self._salvar()
+        self.auto_btn.configure(state="disabled", text="Automático rodando...")
+        self._em_fundo(lambda: self._auto_rodar(int(teto)), self._auto_fim,
+                       "Modo automático: começando...")
+
+    def _auto_etapa(self, txt):
+        self.after(0, lambda: self.auto_info.configure(text="Automático: " + txt, text_color=TXT))
+        self._prog(0.0, txt)
+
+    def _auto_rodar(self, teto):
+        ini, rel, erro = time.time(), [], ""
+        pular = set()
+        hf = self.hf
+        saldo0 = None
+        try:
+            antigo, novo = self._nomes()
+            try:
+                saldo0 = hf.saldo()
+            except Exception:
+                pass
+            # 1. rótulo do pote novo
+            if not (self.estado.get("descricao") or "").strip():
+                self._auto_etapa("lendo o rótulo do pote novo")
+                self._rotulo_bloq()
+                self.after(0, lambda: (self.desc.delete(0, "end"),
+                                       self.desc.insert(0, self.estado.get("descricao", ""))))
+            # 2. referência do pote antigo (se não houver print, acha no vídeo)
+            ants = [x for x in self.estado.get("antigos", []) if os.path.exists(x)]
+            if not ants:
+                self._auto_etapa("procurando o pote antigo no vídeo")
+                self.local.rodar(["achar_antigo", "--video", self.video, "--antigo", antigo,
+                                  "--proj", str(self.proj)], on_prog=self._prog, script="visao.py")
+                ants = [x for x in (self.local.json or []) if os.path.exists(x)]
+                if not ants:
+                    raise RuntimeError("não achei o pote antigo no vídeo sozinho: adicione 1 print "
+                                       "dele no passo 2 e clique em automático de novo")
+                self.estado["antigos"] = ants
+                self._salvar()
+                self.after(0, self._mostrar_potes)
+            # 3. cenas com o pote
+            if not (self.proj / "planos.json").exists():
+                self._auto_etapa("achando as cenas com o pote antigo")
+                self.local.rodar(["detectar", "--video", self.video, "--refs", *ants,
+                                  "--proj", str(self.proj)], on_prog=self._prog)
+            self.after(0, self._desenhar_cenas)
+            # 4. um quadro por grupo + leitura de cada cena
+            self._auto_etapa("separando os quadros e lendo as cenas")
+            self.local.rodar(["quadros", "--proj", str(self.proj)], on_prog=self._prog)
+            self._adotar_quadros()
+            if not self.grupos:
+                raise RuntimeError("nenhuma cena com o pote antigo foi encontrada")
+            self._cenas_bloq()
+            self.after(0, lambda: (self._desenhar_cenas(), self._desenhar_imagens(),
+                                   self._desenhar_videos()))
+            # cena que o detector marcou mas NÃO mostra o produto: fica como está
+            pular = {g for g, d in self.grupos.items() if d.get("sem_produto") and not d.get("img")}
+            if pular and len(pular) == len(self.grupos):
+                pular = set()                               # nunca deixa tudo de fora
+            if pular:
+                rel.append(f"{len(pular)} cena(s) marcada(s) pelo detector não mostram o produto e ficaram "
+                           "como no original (se alguma mostrar, gere pelo passo 4): "
+                           + ", ".join(f"{g} ({fmt_time(self.grupos[g].get('t', 0))})" for g in sorted(pular)))
+            # 5. custo contra o limite
+            self._auto_etapa("calculando o custo")
+            if not self.estado.get("pote_novo_id"):
+                self.estado["pote_novo_id"] = hf.subir(self.estado["pote_novo"])
+                self._salvar()
+            try:
+                ci = hf.custo("imagem", dict(self._params_imagem({"quadro_id": "x"}), medias=[]))
+            except Exception:
+                ci = 6.5                                  # tabela conhecida, se a consulta falhar
+            sem_img = [g for g, d in self.grupos.items() if not d.get("img_ok") and g not in pular]
+            sem_vid = [g for g, d in self.grupos.items() if not d.get("aprovado") and g not in pular]
+            tabela, cv = {}, 0.0
+            for g in sem_vid:
+                pv = dict(self._params_video(g), medias=[])
+                k = (pv["model"], pv.get("duration"), pv.get("resolution"), pv.get("mode"))
+                if k not in tabela:
+                    try:
+                        tabela[k] = hf.custo("video", pv)
+                    except Exception:
+                        tabela[k] = float(pv.get("duration") or 5) * (3.25 if pv.get("resolution") == "1080p"
+                                                                     else 2.25)
+                cv += tabela[k]
+            est = ci * len(sem_img) * 1.25 + cv * 1.1        # folga para o que for refeito
+            if est > teto:
+                raise RuntimeError(
+                    f"a estimativa é de {est:.0f} créditos ({len(sem_img)} imagens e {len(sem_vid)} "
+                    f"vídeos) e passa do limite de {teto}. Nada foi gasto: aumente o limite ou "
+                    "desmarque cenas no passo 3")
+            rel.insert(0, f"{len(self.grupos) - len(pular)} grupos de cena · estimativa {est:.0f} créditos")
+            # 6. imagens: gera, confere, refaz as reprovadas (até 3 tentativas)
+            for rodada in range(3):
+                alvo = [g for g, d in sorted(self.grupos.items()) if not d.get("img_ok") and g not in pular]
+                if not alvo:
+                    break
+                self._auto_etapa(f"gerando {len(alvo)} imagem(ns)"
+                                 + (f" (tentativa {rodada + 1})" if rodada else ""))
+                falhas = self._rodar_imagens(alvo)
+                if falhas and rodada == 2:
+                    rel.append("imagens que o Higgsfield não entregou: " + "; ".join(falhas)[:200])
+                feitas = [g for g in alvo if self.grupos[g].get("img")]
+                if feitas:
+                    self._auto_etapa(f"conferindo {len(feitas)} imagem(ns)")
+                    self._conferir_bloq(feitas)
+                self.after(0, lambda: (self._desenhar_imagens(), self._desenhar_videos()))
+            # 7. vídeos: gera, confere, refaz os reprovados (até 2 tentativas)
+            for rodada in range(2):
+                alvo = [g for g, d in sorted(self.grupos.items())
+                        if d.get("img_ok") and not d.get("aprovado")]
+                if not alvo:
+                    break
+                self._auto_etapa(f"gerando {len(alvo)} vídeo(s)"
+                                 + (f" (tentativa {rodada + 1})" if rodada else ""))
+                falhas = self._rodar_videos(alvo)
+                if falhas and rodada == 1:
+                    rel.append("vídeos que o Higgsfield não entregou: " + "; ".join(falhas)[:200])
+                feitos = [g for g in alvo if self.grupos[g].get("video")]
+                if feitos:
+                    self._auto_etapa(f"conferindo {len(feitos)} vídeo(s)")
+                    self._conferir_bloq(feitos, videos=True)
+                self.after(0, self._desenhar_videos)
+            # 8. legendas e montagem
+            self._auto_etapa("refazendo as legendas")
+            self.local.rodar(["legendas", "--proj", str(self.proj), "--work", str(self.work),
+                              "--audio", self.audio], on_prog=self._prog)
+            self.local.rodar(["previa", "--proj", str(self.proj), "--work", str(self.work)],
+                             on_prog=self._prog)
+            self.after(0, self._desenhar_estilo)
+            # nome antigo ainda ESCRITO em cena sem pote (lettering, logotipo, site): só avisa
+            try:
+                self._auto_etapa("procurando o nome antigo escrito nas outras cenas")
+                self.local.rodar(["nomes_soltos", "--proj", str(self.proj), "--antigo", antigo,
+                                  "--novo", novo], on_prog=self._prog, script="visao.py")
+                soltos = self.local.json or []
+                if soltos:
+                    cenas = sorted({x["plano"] for x in soltos})
+                    itens = []
+                    for pid in cenas[:8]:
+                        x = next(y for y in soltos if y["plano"] == pid)
+                        itens.append(f"{fmt_time(x['t'])} “{str(x['texto'])[:28]}”")
+                    rel.append(f"ATENÇÃO: o nome antigo ainda aparece escrito em {len(cenas)} cena(s) sem "
+                               "pote (marque a cena no passo 3 para trocar): " + ", ".join(itens)
+                               + (" ..." if len(cenas) > 8 else ""))
+            except JobCancelado:
+                raise
+            except Exception:
+                pass
+            self._auto_etapa("montando o vídeo final e o XML")
+            stem = Path(self.video).stem
+            saida = self.outdir / f"{stem} - pote novo.mp4"
+            xml = self.outdir / f"{stem} - pote novo.xml"
+            self.local.rodar(["montar", "--proj", str(self.proj), "--work", str(self.work),
+                              "--audio", self.audio, "--saida", str(saida), "--xml", str(xml)],
+                             on_prog=self._prog)
+            rel.append(f"vídeo: {saida.name} · XML: {xml.name}")
+        except JobCancelado:
+            raise
+        except Exception as e:
+            erro = erro_curto(e, 300)
+            try:
+                registrar_erro_cru({"evento": "troca de potes: automático", "erro": str(e)[:500]})
+            except Exception:
+                pass
+        # o que ficou de fora, para a pessoa corrigir à mão nos passos de baixo
+        G = self.grupos
+        sem_i = sorted(g for g, d in G.items() if not d.get("img_ok") and g not in pular)
+        sem_v = sorted(g for g, d in G.items() if d.get("img_ok") and not d.get("aprovado"))
+        olhe = sorted(g for g, d in G.items()
+                      if "olhe" in (d.get("img_nota") or "") or "olhe" in (d.get("vid_nota") or ""))
+        if G:
+            rel.append(f"{sum(1 for d in G.values() if d.get('aprovado'))} de {len(G) - len(pular)} grupos trocados")
+        if sem_i:
+            rel.append("imagem reprovada (ficou com o pote antigo): " + ", ".join(sem_i))
+        if sem_v:
+            rel.append("vídeo reprovado (ficou com o pote antigo): " + ", ".join(sem_v))
+        if olhe:
+            rel.append("aprovados com aviso para você olhar: " + ", ".join(olhe))
+        M = self._ler("montagem.json", {}) or {}
+        if M.get("bordas"):
+            rel.append(f"{len(M['bordas'])} borda(s) de cena com quadro fora do lugar (ver Detalhes)")
+        try:
+            if saldo0 is not None:
+                rel.append(f"créditos gastos: {saldo0 - hf.saldo():.0f}")
+        except Exception:
+            pass
+        rel.append(f"tempo: {fmt_dur(time.time() - ini)}")
+        return {"erro": erro, "rel": rel}
+
+    def _auto_fim(self, r):
+        self.auto_btn.configure(state="normal", text="Fazer tudo automático")
+        self.barra.set(1)
+        self._desenhar_cenas()
+        self._desenhar_imagens()
+        self._desenhar_videos()
+        linhas = list(r.get("rel") or [])
+        if r.get("erro"):
+            linhas.insert(0, "PAROU: " + r["erro"])
+        texto = "Automático — " + " · ".join(linhas)
+        self.estado["auto_relatorio"] = texto
+        self._salvar()
+        self.auto_info.configure(text=texto, text_color=RED if r.get("erro") else GREEN)
+        try:
+            (self.outdir / f"{Path(self.video).stem} - relatório do automático.txt").write_text(
+                "\n".join(linhas) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        if r.get("erro"):
+            self._msg("O automático parou: " + r["erro"], RED)
+        else:
+            self._msg("Automático terminou. Veja o resumo no topo e a pasta de saída.", GREEN)
+            M = self._ler("montagem.json", {}) or {}
+            if M.get("saida"):
+                self.mont_info.configure(text=f"Pronto: {Path(M['saida']).name}", text_color=GREEN)
+            open_in_finder(str(self.outdir))
 
     def _adicionar_antigo(self):
         if len(self.estado.get("antigos", [])) >= 3:
@@ -5910,32 +6402,66 @@ class PotesJanela(ctk.CTkToplevel):
         P = self._ler("planos.json")
         if not P:
             return
-        for w in self.cenas_grade.winfo_children():
-            w.destroy()
         so = bool(self.so_marc.get())
-        planos = [p for p in P["planos"] if p.get("pote") or not so]
+        self._planos_tela = {p["id"]: p for p in P["planos"]}
         marc = [p for p in P["planos"] if p.get("pote")]
         self.cenas_info.configure(text=f"{len(marc)} de {len(P['planos'])} planos marcados · "
                                        f"{sum(p['t1'] - p['t0'] for p in marc):.0f} s com pote")
-        self._vars_cena = {}
-        COLS = 7
-        for i, p in enumerate(planos):
-            cel = ctk.CTkFrame(self.cenas_grade, fg_color=GLASS_2 if not p.get("pote") else "#3d5a4a",
-                               corner_radius=R_PNL)
-            cel.grid(row=i // COLS, column=i % COLS, padx=3, pady=3, sticky="n")
-            im = self._thumb(self.proj / p["mini"], 120)
-            lb = ctk.CTkLabel(cel, text="", image=im)
-            lb.pack(padx=4, pady=(4, 0))
-            v = tk.BooleanVar(value=bool(p.get("pote")))
-            self._vars_cena[p["id"]] = v
-            ctk.CTkCheckBox(cel, text=f"{fmt_time(p['t0'])} · {p['t1'] - p['t0']:.1f}s"
-                            + (f" · {p['grupo']}" if p.get("grupo") and p.get("pote") else ""),
-                            variable=v, width=20, checkbox_width=16, checkbox_height=16,
-                            font=ctk.CTkFont(size=10), text_color=TXT,
-                            command=lambda pid=p["id"], c=cel, var=v: self._marcar(pid, var, c)).pack(
-                padx=4, pady=4, anchor="w")
-            lb.bind("<Button-1>", lambda e, pid=p["id"], var=v, c=cel: (var.set(not var.get()),
-                                                                     self._marcar(pid, var, c)))
+        # a marcação pode ter mudado fora da tela (detecção nova, modo automático)
+        for pid, (cel, _a) in self._cels.get("cenas", {}).items():
+            p, v = self._planos_tela.get(pid), self._vars_cena.get(pid)
+            if p is not None and v is not None and bool(v.get()) != bool(p.get("pote")):
+                v.set(bool(p.get("pote")))
+                cel.configure(fg_color="#3d5a4a" if p.get("pote") else GLASS_2)
+        self._cenas_itens = [(p["id"], (p["mini"], round(p["t0"], 3), round(p["t1"], 3),
+                                        p.get("grupo") if p.get("pote") else None))
+                             for p in P["planos"] if p.get("pote") or not so]
+        self._cenas_vez = getattr(self, "_cenas_vez", 0) + 1
+        self._cenas_passo(0, self._cenas_vez)
+
+    def _cenas_passo(self, ini, vez):
+        """Monta a grade de cenas em fatias: 260 cartões de uma vez congelavam
+        a janela por segundos. Cartão que já existe só muda de posição."""
+        if vez != getattr(self, "_cenas_vez", 0) or not self.winfo_exists():
+            return
+        itens = self._cenas_itens
+        cache = self._cels.setdefault("cenas", {})
+        novos, fim = 0, ini
+        while fim < len(itens) and novos < 24:
+            cid, assin = itens[fim]
+            ent = cache.get(cid)
+            if ent is None or ent[1] != assin:
+                if ent is not None:
+                    ent[0].destroy()
+                cel = ctk.CTkFrame(self.cenas_grade, fg_color=GLASS_2, corner_radius=R_PNL)
+                self._construir_cena(cel, cid)
+                ent = cache[cid] = (cel, assin)
+                novos += 1
+            ent[0].grid(row=fim // 7, column=fim % 7, padx=3, pady=3, sticky="n")
+            fim += 1
+        if fim < len(itens):
+            self.after(12, lambda: self._cenas_passo(fim, vez))
+            return
+        vis = {cid for cid, _a in itens}
+        for cid, (cel, _a) in cache.items():
+            if cid not in vis:
+                cel.grid_remove()
+
+    def _construir_cena(self, cel, pid):
+        p = self._planos_tela[pid]
+        cel.configure(fg_color="#3d5a4a" if p.get("pote") else GLASS_2)
+        lb = ctk.CTkLabel(cel, text="", image=self._thumb(self.proj / p["mini"], 120))
+        lb.pack(padx=4, pady=(4, 0))
+        v = tk.BooleanVar(value=bool(p.get("pote")))
+        self._vars_cena[pid] = v
+        ctk.CTkCheckBox(cel, text=f"{fmt_time(p['t0'])} · {p['t1'] - p['t0']:.1f}s"
+                        + (f" · {p['grupo']}" if p.get("grupo") and p.get("pote") else ""),
+                        variable=v, width=20, checkbox_width=16, checkbox_height=16,
+                        font=ctk.CTkFont(size=10), text_color=TXT,
+                        command=lambda c=cel, var=v: self._marcar(pid, var, c)).pack(
+            padx=4, pady=4, anchor="w")
+        lb.bind("<Button-1>", lambda e, var=v, c=cel: (var.set(not var.get()),
+                                                       self._marcar(pid, var, c)))
 
     def _marcar(self, pid, var, cel):
         P = self._ler("planos.json")
@@ -5954,82 +6480,107 @@ class PotesJanela(ctk.CTkToplevel):
             return
 
         def t():
-            return self.local.rodar(["quadros", "--proj", str(self.proj)], on_prog=self._prog)
+            self.local.rodar(["quadros", "--proj", str(self.proj)], on_prog=self._prog)
+            novos = self._adotar_quadros()
+            lidas = 0
+            try:
+                lidas = self._cenas_bloq()
+            except JobCancelado:
+                raise
+            except Exception as e:            # sem a leitura o fluxo manual segue igual
+                registrar_erro_cru({"evento": "troca de potes: ler cenas", "erro": str(e)[:300]})
+            return len(novos), lidas
 
         def fim(r):
-            Q = self._ler("quadros.json", {})
-            novos = {}
-            for g, q in Q.items():
-                velho = self.grupos.get(g, {})
-                if velho.get("quadro") == q["quadro"] and abs(velho.get("t", -1) - q["t"]) < 0.01:
-                    novos[g] = dict(velho, **q)            # mantém imagem/vídeo já feitos
-                else:
-                    novos[g] = dict(q, cena=CENA_PADRAO)
-            self.grupos = novos
-            self._salvar()
+            n, lidas = r
             self._desenhar_cenas()
             self._desenhar_imagens()
             self._desenhar_videos()
-            self._msg(f"{len(novos)} grupos prontos para gerar as imagens.", GREEN)
-        self._em_fundo(t, fim, "Separando um quadro por grupo...")
+            extra = f" O app já leu {lidas} cena(s) e escolheu o tipo de vídeo de cada uma." if lidas else ""
+            self._msg(f"{n} grupos prontos para gerar as imagens.{extra}", GREEN)
+        self._em_fundo(t, fim, "Separando um quadro por grupo e lendo as cenas...")
 
     # -- 4. imagens ------------------------------------------------------------
     def _params_imagem(self, g):
-        antigo = ", ".join(a for a, _ in self.pares) if self.pares else ""
-        desc = self.desc.get().strip()
+        antigo, novo = self._nomes()
+        desc = (self.estado.get("descricao") or "").strip()
+        trocas = [(x, y) for x, y in (g.get("trocas_texto") or []) if x and y and x != y][:6]
+        textos = ""
+        if trocas:
+            textos = (" Replace these texts exactly: "
+                      + "; ".join(f"“{x}” becomes “{y}”" for x, y in trocas) + ".")
+        lettering = ""
+        if g.get("lettering"):
+            lettering = (f" Also remove the large graphic text “{g['lettering']}” laid over the "
+                         "picture and rebuild what is behind it.")
+        nota = ""
+        if g.get("img_nota"):
+            # tentativa anterior reprovada: diz ao gerador o que consertar
+            nota = (" A previous attempt was rejected ("
+                    + g["img_nota"].replace("reprovada pela conferência: ", "")[:200]
+                    + "): fix exactly that.")
         prompt = PROMPT_TROCA_POTE.format(desc=(": " + desc) if desc else "",
-                                          antigo=(antigo + " ") if antigo else "")
+                                          antigo=(antigo + " ") if antigo else "",
+                                          novo=(f" “{novo}”") if novo else "",
+                                          textos=textos, lettering=lettering, nota=nota)
         return {"model": HF_IMG_MODELO, "quality": "high", "resolution": "2k",
                 "aspect_ratio": "9:16", "prompt": prompt,
                 "medias": [{"value": g.get("quadro_id", ""), "role": "image"},
                            {"value": self.estado.get("pote_novo_id", ""), "role": "image"}]}
 
     def _desenhar_imagens(self):
-        for w in self.img_grade.winfo_children():
-            w.destroy()
         if not self.grupos:
-            self._txt(self.img_grade, "Confirme as cenas (passo 3) para aparecerem aqui.").pack(anchor="w")
+            self._grade(self.img_grade, "img", [], 3, None)
+            self._aviso_grade(self.img_grade, "img",
+                              "Confirme as cenas (passo 3) para aparecerem aqui.")
             return
-        COLS = 3
-        pend = 0
-        for i, (g, d) in enumerate(sorted(self.grupos.items())):
-            cel = ctk.CTkFrame(self.img_grade, fg_color=GLASS_2, corner_radius=R_PNL)
-            cel.grid(row=i // COLS, column=i % COLS, padx=4, pady=4, sticky="n")
-            topo = ctk.CTkFrame(cel, fg_color="transparent")
-            topo.pack(fill="x", padx=6, pady=(6, 0))
-            ctk.CTkLabel(topo, text=f"{g} · {d.get('planos', 1)} plano(s) · até {d.get('maior', 0):.1f}s",
-                         text_color=TXT, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
-            par = ctk.CTkFrame(cel, fg_color="transparent")
-            par.pack(padx=6, pady=4)
-            a = self._thumb(d["quadro"], 140)
-            ctk.CTkLabel(par, text="", image=a).pack(side="left")
-            if d.get("img") and os.path.exists(d["img"]):
-                b = self._thumb(d["img"], 140)
-                lb = ctk.CTkLabel(par, text="", image=b, cursor="hand2")
-                lb.pack(side="left", padx=(6, 0))
-                lb.bind("<Button-1>", lambda e, p=d["img"]: abrir_arquivo(p))
-            else:
-                est = d.get("img_estado", "")
-                ctk.CTkLabel(par, text=est or "sem imagem", width=140, height=120, fg_color=GLASS_3,
-                             text_color=AMBER if est else TXT_DIM, wraplength=130,
-                             corner_radius=R_PNL).pack(side="left", padx=(6, 0))
-            base = ctk.CTkFrame(cel, fg_color="transparent")
-            base.pack(fill="x", padx=6, pady=(0, 6))
-            if d.get("img"):
-                v = tk.BooleanVar(value=bool(d.get("img_ok")))
-                ctk.CTkCheckBox(base, text="Aprovada", variable=v, width=20, checkbox_width=16,
-                                checkbox_height=16, font=ctk.CTkFont(size=11), text_color=TXT,
-                                command=lambda gg=g, var=v: self._aprovar_img(gg, var)).pack(side="left")
-                ctk.CTkButton(base, text="Refazer", width=70, height=24, fg_color=GLASS_3,
-                              hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
-                              command=lambda gg=g: self._gerar_imagens([gg])).pack(side="right")
-            else:
-                pend += 1
+        self._aviso_grade(self.img_grade, "img", "")
+        itens = [(g, (d.get("quadro"), d.get("img"), d.get("img_estado", ""), d.get("planos"),
+                      d.get("maior"), d.get("img_nota", "")))
+                 for g, d in sorted(self.grupos.items())]
+        self._grade(self.img_grade, "img", itens, 3, self._construir_img)
+        for g, d in self.grupos.items():            # caixas seguem o estado (modo automático)
+            v = self._vars_img.get(g)
+            if v is not None and bool(v.get()) != bool(d.get("img_ok")):
+                v.set(bool(d.get("img_ok")))
         n = len(self.grupos)
-        feitas = sum(1 for d in self.grupos.values() if d.get("img"))
+        pend = sum(1 for d in self.grupos.values() if not d.get("img"))
+        feitas = n - pend
         ok = sum(1 for d in self.grupos.values() if d.get("img_ok"))
         self.img_info.configure(text=f"{feitas}/{n} geradas · {ok} aprovadas · ~6,5 créditos por imagem")
         self.img_btn.configure(text=f"Gerar imagens ({pend})" if pend else "Gerar imagens")
+
+    def _construir_img(self, cel, g):
+        d = self.grupos[g]
+        topo = ctk.CTkFrame(cel, fg_color="transparent")
+        topo.pack(fill="x", padx=6, pady=(6, 0))
+        ctk.CTkLabel(topo, text=f"{g} · {d.get('planos', 1)} plano(s) · até {d.get('maior', 0):.1f}s",
+                     text_color=TXT, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
+        par = ctk.CTkFrame(cel, fg_color="transparent")
+        par.pack(padx=6, pady=4)
+        ctk.CTkLabel(par, text="", image=self._thumb(d["quadro"], 140)).pack(side="left")
+        if d.get("img") and os.path.exists(d["img"]):
+            lb = ctk.CTkLabel(par, text="", image=self._thumb(d["img"], 140), cursor="hand2")
+            lb.pack(side="left", padx=(6, 0))
+            lb.bind("<Button-1>", lambda e, p=d["img"]: abrir_arquivo(p))
+        else:
+            est = d.get("img_estado", "")
+            ctk.CTkLabel(par, text=est or "sem imagem", width=140, height=120, fg_color=GLASS_3,
+                         text_color=AMBER if est else TXT_DIM, wraplength=130,
+                         corner_radius=R_PNL).pack(side="left", padx=(6, 0))
+        if d.get("img_nota"):
+            self._txt(cel, d["img_nota"], larg=290).pack(anchor="w", padx=6)
+        base = ctk.CTkFrame(cel, fg_color="transparent")
+        base.pack(fill="x", padx=6, pady=(0, 6))
+        if d.get("img"):
+            v = tk.BooleanVar(value=bool(d.get("img_ok")))
+            self._vars_img[g] = v
+            ctk.CTkCheckBox(base, text="Aprovada", variable=v, width=20, checkbox_width=16,
+                            checkbox_height=16, font=ctk.CTkFont(size=11), text_color=TXT,
+                            command=lambda var=v: self._aprovar_img(g, var)).pack(side="left")
+            ctk.CTkButton(base, text="Refazer", width=70, height=24, fg_color=GLASS_3,
+                          hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
+                          command=lambda: self._gerar_imagens([g])).pack(side="right")
 
     def _aprovar_img(self, g, var):
         self.grupos[g]["img_ok"] = bool(var.get())
@@ -6050,6 +6601,7 @@ class PotesJanela(ctk.CTkToplevel):
             self._msg("Todas as imagens já foram geradas. Use Refazer na que não ficou boa.", AMBER)
             return
         self.estado["descricao"] = self.desc.get().strip()
+        self._salvar()
         hf = self.hf
 
         def t():
@@ -6069,68 +6621,156 @@ class PotesJanela(ctk.CTkToplevel):
                            "Gerando as imagens...")
         self._em_fundo(t, confirma, "Calculando o custo...")
 
-    def _rodar_imagens(self, alvo):
-        hf = self.hf
-        jobs = {}
-        for k, g in enumerate(alvo):
-            d = self.grupos[g]
-            self._prog(0.05 + 0.25 * k / len(alvo), f"enviando {g}")
-            if not d.get("quadro_id"):
-                d["quadro_id"] = hf.subir(d["quadro"])
-            params = self._params_imagem(d)
-            try:
-                job = hf.gerar_imagem(params)
-            except ApiError as e:
-                if "model" in str(e).lower():
-                    job = hf.gerar_imagem(dict(params, model=HF_IMG_MODELO_RESERVA))
-                else:
-                    raise
-            d.update(img_job=job, img_estado="gerando...", img_ok=False, aprovado=False)
-            d.pop("img", None)
-            d.pop("video", None)          # vídeo feito da imagem antiga não vale mais
-            jobs[job] = g
-            self._salvar()
-        self.after(0, self._desenhar_imagens)
-        return self._esperar_jobs(jobs, "img", ".png", 0.3)
+    LEVA = 12          # pedidos abertos ao mesmo tempo no Higgsfield
 
-    def _esperar_jobs(self, jobs, chave, ext, f0):
-        """Espera os pedidos e baixa cada resultado em grupos/<g>/<chave>_N.ext."""
-        hf, falhas, prazo = self.hf, [], time.time() + 60 * 40
-        abertos = dict(jobs)
-        total = len(jobs)
-        while abertos and time.time() < prazo:
-            lote = list(abertos)[:12]
+    def _pedir_imagem(self, g):
+        d = self.grupos[g]
+        if not d.get("quadro_id"):
+            d["quadro_id"] = self.hf.subir(d["quadro"])
+        params = self._params_imagem(d)
+        try:
+            job = self.hf.gerar_imagem(params)
+        except ErroDeRede:
+            raise
+        except ApiError as e:
+            if "model" in str(e).lower():
+                job = self.hf.gerar_imagem(dict(params, model=HF_IMG_MODELO_RESERVA))
+            else:
+                raise
+        d.update(img_job=job, img_estado="gerando...", img_ok=False, aprovado=False)
+        d.pop("img", None)
+        d.pop("video", None)          # vídeo feito da imagem antiga não vale mais
+        return job
+
+    def _pedir_video(self, g):
+        d = self.grupos[g]
+        job = self.hf.gerar_video(self._params_video(g))
+        d.update(vid_job=job, vid_estado="gerando...", aprovado=False)
+        d.pop("video", None)
+        return job
+
+    def _rodar_imagens(self, alvo):
+        return self._rodar_lote(alvo, "img", ".png", self._pedir_imagem)
+
+    def _rodar_videos(self, alvo):
+        return self._rodar_lote(alvo, "vid", ".mp4", self._pedir_video)
+
+    def _rodar_lote(self, alvo, chave, ext, pedir):
+        """Pede e espera os resultados em levas; devolve a lista de falhas.
+
+        Uma cena que o Higgsfield recusa, um envio que cai ou um download que
+        falha NÃO derruba as outras: a cena é tentada de novo (até 3 vezes) e,
+        se não der, fica marcada como falha e o resto segue. No máximo LEVA
+        pedidos ficam abertos de cada vez (o Higgsfield recusa pedido demais ao
+        mesmo tempo); conforme uns terminam, os próximos entram. O prazo só
+        vence se nada andar por 30 minutos."""
+        hf = self.hf
+        campo = "img" if chave == "img" else "video"
+        redesenhar = self._desenhar_imagens if chave == "img" else self._desenhar_videos
+        fila, abertos, falhas = list(alvo), {}, []
+        tent, tent_baixar = {}, {}
+        total = max(1, len(alvo))
+        prazo = time.time() + 40 * 60
+        pedir_depois = 0.0
+        leva = self.LEVA
+
+        def falhou(g, motivo):
+            self.grupos[g][f"{chave}_estado"] = ("falhou: " + motivo)[:120]
+            falhas.append(f"{g}: {motivo}")
+
+        while (fila or abertos) and time.time() < prazo:
+            pediu = False
+            while fila and len(abertos) < leva and time.time() >= pedir_depois:
+                g = fila.pop(0)
+                self._prog((total - len(fila) - len(abertos) - 1) / total * 0.9 + 0.05,
+                           f"pedindo {g} ({'imagem' if chave == 'img' else 'vídeo'})")
+                try:
+                    job = pedir(g)
+                except JobCancelado:
+                    raise
+                except Exception as e:
+                    msg = str(e).lower()
+                    if re.search(r"insufficient|not enough|out of credits|no credits|saldo", msg):
+                        # acabou o crédito: não adianta insistir cena por cena
+                        for x in [g] + fila:
+                            falhou(x, "créditos insuficientes no Higgsfield")
+                        fila = []
+                    elif abertos and re.search(r"concurr|too many|queue|rate.?limit|429|simultan|"
+                                               r"parallel|busy|capacity|in progress", msg):
+                        # o Higgsfield disse que está cheio: este passa a ser o
+                        # limite da leva e a cena volta quando um pedido terminar
+                        leva = max(1, len(abertos))
+                        fila.insert(0, g)
+                        pedir_depois = time.time() + 20
+                    else:
+                        tent[g] = tent.get(g, 0) + 1
+                        if tent[g] < 3:
+                            fila.append(g)       # rede ou recusa passageira: tenta depois
+                            pedir_depois = time.time() + (25 if abertos else 8)
+                        else:
+                            falhou(g, erro_curto(e, 100))
+                    self._salvar()
+                    break
+                abertos[job] = g
+                pediu = True
+                self._salvar()
+            if pediu:
+                self.after(0, redesenhar)
+            if not abertos:
+                if fila:
+                    time.sleep(max(1.0, min(10.0, pedir_depois - time.time())))
+                continue
             try:
-                st = hf.esperar(lote)
-            except (ErroDeRede, ApiError):
+                st = hf.esperar(list(abertos)[:12])
+            except JobCancelado:
+                raise
+            except Exception:
                 time.sleep(10)
                 continue
+            andou = False
             for job, (status, url, erro) in st.items():
                 g = abertos.get(job)
                 if not g:
                     continue
                 d = self.grupos[g]
                 if status == "completed" and url:
-                    n = len(list((self.proj / "grupos" / g).glob(f"{chave}_*{ext}"))) + 1
-                    dst = self.proj / "grupos" / g / f"{chave}_{n}{ext}"
-                    baixar_arquivo(url, dst)
-                    d[chave if chave == "img" else "video"] = str(dst)
+                    pasta = self.proj / "grupos" / g
+                    n = len(list(pasta.glob(f"{chave}_*{ext}"))) + 1
+                    dst = pasta / f"{chave}_{n}{ext}"
+                    try:
+                        baixar_arquivo(url, dst)
+                    except Exception as e:
+                        tent_baixar[job] = tent_baixar.get(job, 0) + 1
+                        if tent_baixar[job] < 3:
+                            continue             # o resultado continua lá: baixa na próxima volta
+                        falhou(g, "não deu para baixar o resultado (" + erro_curto(e, 60) + ")")
+                        abertos.pop(job)
+                        andou = True
+                        continue
+                    d[campo] = str(dst)
                     d[f"{chave}_estado"] = ""
                     abertos.pop(job)
+                    andou = True
                 elif status in ("failed", "nsfw", "ip_detected", "canceled", "cancelled"):
-                    d[f"{chave}_estado"] = f"falhou: {erro or status}"[:120]
-                    falhas.append(f"{g}: {erro or status}")
+                    falhou(g, erro or status)
                     abertos.pop(job)
+                    andou = True
+            if andou:
+                prazo = max(prazo, time.time() + 30 * 60)
             self._salvar()
-            feitos = total - len(abertos)
-            self._prog(f0 + (1 - f0) * feitos / total, f"{feitos}/{total} prontos")
-            self.after(0, self._desenhar_imagens if chave == "img" else self._desenhar_videos)
-            if abertos:
+            feitos = len(alvo) - len(abertos) - len(fila)
+            self._prog(0.05 + 0.95 * feitos / total, f"{feitos}/{len(alvo)} prontos")
+            self.after(0, redesenhar)
+            if abertos and not andou:
                 time.sleep(5)
         for job, g in abertos.items():
             self.grupos[g][f"{chave}_estado"] = "demorou demais: tente de novo"
             falhas.append(f"{g}: sem resposta")
+        for g in fila:
+            self.grupos[g][f"{chave}_estado"] = "não foi pedido a tempo: tente de novo"
+            falhas.append(f"{g}: não foi pedido")
         self._salvar()
+        self.after(0, redesenhar)
         return falhas
 
     def _fim_lote(self, falhas, oque):
@@ -6146,6 +6786,8 @@ class PotesJanela(ctk.CTkToplevel):
     def _duracao_video(self, g, modelo):
         maior = float(self.grupos[g].get("maior", 5))
         alvo = int(math.ceil(maior + 0.4))
+        if modelo == "kling4_0":
+            return max(3, min(30, alvo))
         if modelo == "kling3_0":
             return max(3, min(15, alvo))
         if modelo == "seedance_2_5":
@@ -6159,79 +6801,94 @@ class PotesJanela(ctk.CTkToplevel):
              "prompt": prompt + SUFIXO_VIDEO,
              "medias": [{"value": d.get("img_job", ""), "role": "start_image"}]}
         p.update(extra)
+        if modelo == "kling4_0":
+            p["resolution"] = self.estado.get("vid_res", "720p")
         if modelo == "minimax_hailuo":
             p.pop("aspect_ratio", None)
         return p
 
     def _desenhar_videos(self):
-        for w in self.vid_grade.winfo_children():
-            w.destroy()
         prontos = [(g, d) for g, d in sorted(self.grupos.items()) if d.get("img_ok")]
         if not prontos:
-            self._txt(self.vid_grade, "Aprove imagens no passo 4 para aparecerem aqui.").pack(anchor="w")
+            self._grade(self.vid_grade, "vid", [], 3, None)
+            self._aviso_grade(self.vid_grade, "vid",
+                              "Aprove imagens no passo 4 para aparecerem aqui.")
             self.vid_info.configure(text="")
             return
-        COLS = 3
-        for i, (g, d) in enumerate(prontos):
-            cel = ctk.CTkFrame(self.vid_grade, fg_color=GLASS_2, corner_radius=R_PNL)
-            cel.grid(row=i // COLS, column=i % COLS, padx=4, pady=4, sticky="n")
-            topo = ctk.CTkFrame(cel, fg_color="transparent")
-            topo.pack(fill="x", padx=6, pady=(6, 2))
-            ctk.CTkLabel(topo, text=g, text_color=TXT,
-                         font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
-            om = ctk.CTkOptionMenu(topo, values=list(CENAS_VIDEO), width=210, height=24,
-                                   fg_color=GLASS_3, button_color=GLASS_3, text_color=TXT,
-                                   font=ctk.CTkFont(size=10),
-                                   command=lambda v, gg=g: self._mudar_cena(gg, v))
-            om.set(d.get("cena") or CENA_PADRAO)
-            om.pack(side="right")
-            par = ctk.CTkFrame(cel, fg_color="transparent")
-            par.pack(padx=6, pady=4)
-            b = self._thumb(d["img"], 110)
-            ctk.CTkLabel(par, text="", image=b).pack(side="left")
-            vid = d.get("video")
-            if vid and os.path.exists(vid):
-                cap = Path(vid).with_suffix(".jpg")
-                if not cap.exists():
-                    try:
-                        subprocess.run([FF.exe(), "-v", "error", "-y", "-ss", "1", "-i", vid, "-frames:v", "1",
-                                        "-vf", "scale=220:-2", str(cap)], timeout=30,
-                                       creationflags=0x08000000 if WINDOWS else 0)
-                    except Exception:
-                        pass
-                c = self._thumb(cap, 110) if cap.exists() else None
-                lb = ctk.CTkLabel(par, text="" if c else "▶ assistir", image=c, cursor="hand2",
-                                  width=110, height=190, fg_color=GLASS_3)
-                lb.pack(side="left", padx=(6, 0))
-                lb.bind("<Button-1>", lambda e, p=vid: abrir_arquivo(p))
-            else:
-                est = d.get("vid_estado", "")
-                ctk.CTkLabel(par, text=est or "sem vídeo", width=110, height=190, fg_color=GLASS_3,
-                             text_color=AMBER if est else TXT_DIM, wraplength=100,
-                             corner_radius=R_PNL).pack(side="left", padx=(6, 0))
-            base = ctk.CTkFrame(cel, fg_color="transparent")
-            base.pack(fill="x", padx=6, pady=(0, 6))
-            if vid:
-                v = tk.BooleanVar(value=bool(d.get("aprovado")))
-                ctk.CTkCheckBox(base, text="Aprovado", variable=v, width=20, checkbox_width=16,
-                                checkbox_height=16, font=ctk.CTkFont(size=11), text_color=TXT,
-                                command=lambda gg=g, var=v: self._aprovar_vid(gg, var)).pack(side="left")
-                ctk.CTkButton(base, text="Assistir", width=64, height=24, fg_color=GLASS_3,
-                              hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
-                              command=lambda p=vid: abrir_arquivo(p)).pack(side="left", padx=4)
-                ctk.CTkButton(base, text="Refazer", width=64, height=24, fg_color=GLASS_3,
-                              hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
-                              command=lambda gg=g: self._gerar_videos([gg])).pack(side="right")
-            modelo = CENAS_VIDEO.get(d.get("cena") or CENA_PADRAO)[0]
-            self._txt(cel, f"{modelo} · {self._duracao_video(g, modelo)} s", larg=300).pack(
-                anchor="w", padx=6, pady=(0, 6))
+        self._aviso_grade(self.vid_grade, "vid", "")
+        itens = [(g, (d.get("img"), d.get("video"), d.get("vid_estado", ""), d.get("cena"),
+                      d.get("maior"), d.get("vid_nota", ""), d.get("cena_auto", "")))
+                 for g, d in prontos]
+        self._grade(self.vid_grade, "vid", itens, 3, self._construir_vid)
+        for g, d in prontos:
+            v = self._vars_vid.get(g)
+            if v is not None and bool(v.get()) != bool(d.get("aprovado")):
+                v.set(bool(d.get("aprovado")))
         feitos = sum(1 for _, d in prontos if d.get("video"))
         ok = sum(1 for _, d in prontos if d.get("aprovado"))
         self.vid_info.configure(text=f"{feitos}/{len(prontos)} gerados · {ok} aprovados · "
                                      "clique no vídeo para assistir")
 
+    def _construir_vid(self, cel, g):
+        d = self.grupos[g]
+        topo = ctk.CTkFrame(cel, fg_color="transparent")
+        topo.pack(fill="x", padx=6, pady=(6, 2))
+        ctk.CTkLabel(topo, text=g, text_color=TXT,
+                     font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
+        om = ctk.CTkOptionMenu(topo, values=list(CENAS_VIDEO), width=210, height=24,
+                               fg_color=GLASS_3, button_color=GLASS_3, text_color=TXT,
+                               font=ctk.CTkFont(size=10),
+                               command=lambda v: self._mudar_cena(g, v))
+        om.set(d.get("cena") or CENA_PADRAO)
+        om.pack(side="right")
+        par = ctk.CTkFrame(cel, fg_color="transparent")
+        par.pack(padx=6, pady=4)
+        ctk.CTkLabel(par, text="", image=self._thumb(d["img"], 110)).pack(side="left")
+        vid = d.get("video")
+        if vid and os.path.exists(vid):
+            cap = Path(vid).with_suffix(".jpg")
+            if not cap.exists():
+                try:
+                    subprocess.run([FF.exe(), "-v", "error", "-y", "-ss", "1", "-i", vid, "-frames:v", "1",
+                                    "-vf", "scale=220:-2", str(cap)], timeout=30,
+                                   creationflags=0x08000000 if WINDOWS else 0)
+                except Exception:
+                    pass
+            c = self._thumb(cap, 110) if cap.exists() else None
+            lb = ctk.CTkLabel(par, text="" if c else "▶ assistir", image=c, cursor="hand2",
+                              width=110, height=190, fg_color=GLASS_3)
+            lb.pack(side="left", padx=(6, 0))
+            lb.bind("<Button-1>", lambda e, p=vid: abrir_arquivo(p))
+        else:
+            est = d.get("vid_estado", "")
+            ctk.CTkLabel(par, text=est or "sem vídeo", width=110, height=190, fg_color=GLASS_3,
+                         text_color=AMBER if est else TXT_DIM, wraplength=100,
+                         corner_radius=R_PNL).pack(side="left", padx=(6, 0))
+        base = ctk.CTkFrame(cel, fg_color="transparent")
+        base.pack(fill="x", padx=6, pady=(0, 6))
+        if vid:
+            v = tk.BooleanVar(value=bool(d.get("aprovado")))
+            self._vars_vid[g] = v
+            ctk.CTkCheckBox(base, text="Aprovado", variable=v, width=20, checkbox_width=16,
+                            checkbox_height=16, font=ctk.CTkFont(size=11), text_color=TXT,
+                            command=lambda var=v: self._aprovar_vid(g, var)).pack(side="left")
+            ctk.CTkButton(base, text="Assistir", width=64, height=24, fg_color=GLASS_3,
+                          hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
+                          command=lambda p=vid: abrir_arquivo(p)).pack(side="left", padx=4)
+            ctk.CTkButton(base, text="Refazer", width=64, height=24, fg_color=GLASS_3,
+                          hover_color=BORDER, text_color=TXT, font=ctk.CTkFont(size=11),
+                          command=lambda: self._gerar_videos([g])).pack(side="right")
+        modelo = CENAS_VIDEO.get(d.get("cena") or CENA_PADRAO, CENAS_VIDEO[CENA_PADRAO])[0]
+        nota = f"{modelo} · {self._duracao_video(g, modelo)} s"
+        if d.get("cena_auto"):
+            nota += f" · cena lida pela IA: {d['cena_auto']}"
+        self._txt(cel, nota, larg=300).pack(anchor="w", padx=6, pady=(0, 2))
+        if d.get("vid_nota"):
+            self._txt(cel, d["vid_nota"], larg=300).pack(anchor="w", padx=6, pady=(0, 6))
+
     def _mudar_cena(self, g, v):
         self.grupos[g]["cena"] = v
+        self.grupos[g]["cena_manual"] = True      # a leitura automática não mexe mais nesta
         self._salvar()
         self._desenhar_videos()
 
@@ -6260,19 +6917,6 @@ class PotesJanela(ctk.CTkToplevel):
             self._em_fundo(lambda: self._rodar_videos(alvo), lambda r: self._fim_lote(r, "vídeos"),
                            "Gerando os vídeos (alguns minutos)...")
         self._em_fundo(t, confirma, "Calculando o custo...")
-
-    def _rodar_videos(self, alvo):
-        jobs = {}
-        for k, g in enumerate(alvo):
-            d = self.grupos[g]
-            self._prog(0.05 + 0.1 * k / len(alvo), f"pedindo o vídeo de {g}")
-            job = self.hf.gerar_video(self._params_video(g))
-            d.update(vid_job=job, vid_estado="gerando...", aprovado=False)
-            d.pop("video", None)
-            jobs[job] = g
-            self._salvar()
-        self.after(0, self._desenhar_videos)
-        return self._esperar_jobs(jobs, "vid", ".mp4", 0.15)
 
     # -- 6. legendas e montagem -----------------------------------------------
     def _analisar_legendas(self):
