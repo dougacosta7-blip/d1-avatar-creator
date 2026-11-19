@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.8.1"
+APP_VERSION = "6.8.2"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -3950,23 +3950,29 @@ def montar_swaps(pares: list, overrides: dict | None = None,
     works" com minúscula no começo da frase. `overrides` são frases inteiras
     reescritas (texto exato da transcrição -> texto novo), vindas do parecer.
     """
-    terms = []
+    grupos = []                 # (texto procurado, regras dele)
     # grafias confirmadas na revisão (o transcritor escreveu o nome de outro
-    # jeito, ou o nome tem uma palavra a mais): entram antes, a mais longa
-    # primeiro, para "Honey Pick Gelatin" sair inteiro e não sobrar "Gelatin"
-    for achar, novo in sorted(extras or [], key=lambda x: -len(x[0])):
+    # jeito, ou o nome tem uma palavra a mais ou a menos)
+    for achar, novo in extras or []:
         if achar.strip() and novo.strip():
-            terms.append({"find": _padrao_termo(achar.strip()), "replace": novo.strip(),
-                          "ignorecase": True})
+            grupos.append((achar.strip(), [{"find": _padrao_termo(achar.strip()),
+                                            "replace": novo.strip(), "ignorecase": True}]))
     for antigo, novo in pares:
         antigo, novo = antigo.strip(), novo.strip()
         if not antigo or not novo:
             continue
+        regras = []
         if antigo == antigo.lower() and novo == novo.lower():
             cap = lambda s: s[:1].upper() + s[1:]
-            terms.append({"find": _padrao_termo(cap(antigo)), "replace": cap(novo)})
-        terms.append({"find": _padrao_termo(antigo), "replace": novo,
-                      "ignorecase": True})
+            regras.append({"find": _padrao_termo(cap(antigo)), "replace": cap(novo)})
+        regras.append({"find": _padrao_termo(antigo), "replace": novo, "ignorecase": True})
+        grupos.append((antigo, regras))
+    # As regras rodam uma depois da outra: a MAIS LONGA tem de vir primeiro,
+    # seja da lista ou das grafias marcadas. Com a grafia curta "Sentinel
+    # Honey" na frente do nome inteiro "Sentinel Honey Peak", o nome virava
+    # "Honey Jell Power Peak" (sobrava a última palavra do nome antigo).
+    grupos.sort(key=lambda g: -len(re.sub(r"[\s\-]+", "", g[0])))
+    terms = [r for _txt, regras in grupos for r in regras]
     return {"terms": terms, "grammar": [],
             "line_overrides": dict(overrides or {}), "spoken": dict(falados or {})}
 
@@ -4180,7 +4186,7 @@ class VslRunner:
             raise JobCancelado()
         self.on_step(chave, "run", "")
         env = dict(os.environ, PATH=vsl_path(), PYTHONUNBUFFERED="1",
-                   PYTHONWARNINGS="ignore")
+                   PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
         # linha de comando resumida no log (o script inline do Demucs é longo)
         partes = [Path(c).name if os.sep in c else c for c in cmd]
         if "-c" in partes:
@@ -4312,8 +4318,19 @@ class VslRunner:
             extra += ["--ignorar", ",".join(self.ignorar)]
         if self.rodada:
             extra += ["--rodada", str(self.rodada)]
-        self._exec(self._vsl("generate", str(self.work), "--tries", "4",
-                             "--lang", self.lang, *extra), "gerar", progresso)
+        try:
+            self._exec(self._vsl("generate", str(self.work), "--tries", "4",
+                                 "--lang", self.lang, *extra), "gerar", progresso)
+        except RuntimeError as exc:
+            m = re.search(r"(\d+) unidade\(s\) falharam", str(exc))
+            if not m:
+                raise
+            n = int(m.group(1))
+            raise RuntimeError(
+                ("1 frase deu" if n == 1 else f"{n} frases deram") + " erro no motor de voz e "
+                "não foram gravadas. As outras já estão guardadas. Clique em “Gerar áudio novo” "
+                "para tentar só as que faltam; se o erro repetir, abra Detalhes e veja as linhas "
+                "com FALHOU.") from None
         self.on_progress(None)
         self.problemas, self.parada = [], None
         try:
@@ -4641,7 +4658,7 @@ class DemucsRunner:
         if self.cancelado:
             raise JobCancelado()
         env = dict(os.environ, PATH=vsl_path(), PYTHONUNBUFFERED="1",
-                   PYTHONWARNINGS="ignore")
+                   PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, env=env, **opcoes_processo())
@@ -5138,7 +5155,7 @@ class LegendaRunner:
         if self.cancelado:
             raise JobCancelado()
         env = dict(os.environ, PATH=vsl_path(), PYTHONUNBUFFERED="1",
-                   PYTHONWARNINGS="ignore")
+                   PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=env,
