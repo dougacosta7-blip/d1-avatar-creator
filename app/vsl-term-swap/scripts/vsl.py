@@ -2170,6 +2170,21 @@ def cmd_generate(a):
             print(f"  [{i}/{len(todo)}] u_{u['a']}_{u['b']} {u['speaker'][:4]} "
                   f"TEMPO ERRADO ({_dur:.1f}s para {_syl} sílabas) — não gerada", flush=True)
             continue
+        # Trecho longo demais: quando a transcrição vem sem ponto final, uma
+        # "frase" pode ter 1 a 4 minutos. O motor de voz grava a frase inteira
+        # de uma vez e a memória da placa cresce com o QUADRADO da duração: um
+        # pedido desses não cabe, derruba o motor (FALHOU) e pode travar a
+        # placa de vídeo com o resto do computador junto (tela preta). Não
+        # manda para a placa: acusa, e o usuário pula (fica o áudio original).
+        _max = float(os.environ.get("VSL_MAX_FRASE", "40") or 40)
+        if _dur > _max:
+            imperfeitas.append({"u": f"u_{u['a']}_{u['b']}", "texto": u["text"],
+                                "faltou": [f"(trecho longo demais: {_dur:.0f} s seguidos sem "
+                                           "fim de frase na transcrição)"],
+                                "longa": True})
+            print(f"  [{i}/{len(todo)}] u_{u['a']}_{u['b']} {u['speaker'][:4]} "
+                  f"LONGA DEMAIS ({_dur:.0f}s numa frase só) — não gerada", flush=True)
+            continue
         best = None
         clean = []          # candidatos sem palavra faltando: (score, t, path, gw)
         ajuste = None       # duração a pedir na próxima tentativa (ver abaixo)

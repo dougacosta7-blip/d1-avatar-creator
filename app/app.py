@@ -94,7 +94,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.8.2"
+APP_VERSION = "6.8.3"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -4327,10 +4327,9 @@ class VslRunner:
                 raise
             n = int(m.group(1))
             raise RuntimeError(
-                ("1 frase deu" if n == 1 else f"{n} frases deram") + " erro no motor de voz e "
-                "não foram gravadas. As outras já estão guardadas. Clique em “Gerar áudio novo” "
-                "para tentar só as que faltam; se o erro repetir, abra Detalhes e veja as linhas "
-                "com FALHOU.") from None
+                ("1 frase deu" if n == 1 else f"{n} frases deram") + " erro no motor de voz. "
+                "As outras estão guardadas. Se já tentou de novo e repetiu, tentar outra vez "
+                "não resolve: veja as linhas com FALHOU em Detalhes.") from None
         self.on_progress(None)
         self.problemas, self.parada = [], None
         try:
@@ -17173,7 +17172,7 @@ class App(ctk.CTk):
 
         # frases com tempo impossível na transcrição (ex.: 0.3 s para 25 sílabas):
         # refazer não adianta; a saída é pular e manter o áudio original nelas
-        errados = []
+        errados, longas = [], []
         try:
             uni = {f"u_{x['a']}_{x['b']}": x for x in
                    json.loads((work / "units.json").read_text("utf-8"))}
@@ -17181,9 +17180,11 @@ class App(ctk.CTk):
             uni = {}
         for p_ in probs:
             x = uni.get(p_.get("u"))
-            if p_.get("tempo_errado") or (x and (x["end"] - x["start"]) > 0 and
-                                          int(x.get("syl_novo") or 0)
-                                          / (x["end"] - x["start"]) > 12):
+            if p_.get("longa"):
+                longas.append(p_)
+            elif p_.get("tempo_errado") or (x and (x["end"] - x["start"]) > 0 and
+                                            int(x.get("syl_novo") or 0)
+                                            / (x["end"] - x["start"]) > 12):
                 errados.append(p_)
 
         def pular():
@@ -17198,7 +17199,7 @@ class App(ctk.CTk):
             except Exception:
                 pass
             n = 0
-            for p_ in errados:
+            for p_ in errados + longas:
                 m = re.match(r"u_(\d+)_(\d+)$", str(p_.get("u")))
                 if not m:
                     continue
@@ -17212,7 +17213,7 @@ class App(ctk.CTk):
                 return
             self._vsl_analisar()
             self.vsl_status.configure(
-                text=f"{len(errados)} frase(s) de tempo errado puladas (ficam com o áudio "
+                text=f"{len(errados) + len(longas)} frase(s) puladas (ficam com o áudio "
                      "original — ouça esse ponto no final). Refazendo o plano; depois "
                      "clique em “Gerar áudio novo”.", text_color=TXT_DIM)
 
@@ -17234,21 +17235,32 @@ class App(ctk.CTk):
             ctk.CTkButton(bar, text=f"Corrigir o tempo ({len(errados)})",
                           fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=INK,
                           command=corrigir).pack(side="left", padx=(0, 8))
-            ctk.CTkButton(bar, text="Pular essas", fg_color=GLASS_3, hover_color=BORDER,
-                          text_color=TXT, width=100,
-                          command=pular).pack(side="left", padx=(0, 8))
-        if len(errados) < len(probs):
-            ctk.CTkButton(bar, text=f"Refazer só essas ({len(probs) - len(errados)})",
+        if longas:
+            ctk.CTkLabel(jan, text=f"{len(longas)} trecho(s) têm mais de 40 segundos seguidos sem "
+                         "fim de frase na transcrição. O motor de voz não grava um trecho desse "
+                         "tamanho de uma vez (tentar derruba o motor e pode travar a placa de "
+                         "vídeo). Refazer não resolve: “Pular” mantém o áudio original neles.",
+                         text_color=RED, wraplength=740, justify="left", anchor="w",
+                         font=ctk.CTkFont(size=12, weight="bold")
+                         ).pack(fill="x", padx=16, pady=(0, 4), before=bar)
+        if errados or longas:
+            ctk.CTkButton(bar, text=f"Pular ({len(errados) + len(longas)})",
                           fg_color=GLASS_3 if errados else ACCENT,
                           hover_color=BORDER if errados else ACCENT_HOVER,
-                          text_color=TXT if errados else INK,
+                          text_color=TXT if errados else INK, width=100,
+                          command=pular).pack(side="left", padx=(0, 8))
+        if len(errados) + len(longas) < len(probs):
+            ctk.CTkButton(bar, text=f"Refazer só essas ({len(probs) - len(errados) - len(longas)})",
+                          fg_color=GLASS_3 if (errados or longas) else ACCENT,
+                          hover_color=BORDER if (errados or longas) else ACCENT_HOVER,
+                          text_color=TXT if (errados or longas) else INK,
                           command=refazer).pack(side="left", padx=(0, 8))
 
         if palavra:
             ctk.CTkButton(bar, text=f"“{palavra}” está lá: continuar", fg_color=GLASS_3,
                           hover_color=BORDER, text_color=TXT,
                           command=palavra_esta_la).pack(side="left")
-        if not parada and not errados:
+        if not parada and not errados and not longas:
             ctk.CTkButton(bar, text="Ouvi, está bom: terminar", fg_color=GLASS_3,
                           hover_color=BORDER, text_color=TXT,
                           command=aceitar).pack(side="left", padx=8)
