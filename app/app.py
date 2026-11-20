@@ -4,6 +4,17 @@
 D1 Avatar Creator v6 — foto + fala -> vídeo falante (HeyGen API v3)
 Código original, escrito do zero.
 
+v6.9 (nov/2026):
+  · aba Inverter: foto em negativo (olhos e boca normais) para a HeyGen e vídeo
+    de volta às cores normais; botão Desinverter na Fila
+  · troca de potes: legenda escrita a partir do ÁUDIO (o OCR só diz onde cada
+    palavra fica), no estilo medido da original e sem passar do número de
+    linhas dela; cenas parecidas reaproveitam a mesma imagem e o mesmo vídeo;
+    XML sem clipes sobrepostos; marcar/aprovar tudo de uma vez; prompt de
+    vídeo com a câmera medida na cena original
+  · VSL: nome antigo pego também quando o transcritor escreve diferente;
+    frases emendadas repartidas; voz da HeyGen não perde tudo por um lote
+
 v6.3 (nov/2026):
   · aba Voz: motor HeyGen Voice (normal, Turbo e Turbo grátis) com os ajustes
     dele (expressividade, normalização, pronúncia, tom e variação em voz
@@ -94,7 +105,7 @@ warnings.filterwarnings("ignore", message=".*not CTkImage.*")
 # ----------------------------------------------------------------------------
 
 APP_NAME = "D1 Avatar Creator"
-APP_VERSION = "6.8.5"
+APP_VERSION = "6.9.0"
 APP_TAGLINE = "Transforme foto + áudio em vídeo"
 
 API_BASE = "https://api.heygen.com"
@@ -3730,6 +3741,39 @@ VSL_SKILL_DIRS = [
     Path(__file__).resolve().parent / "vsl-term-swap",
 ]
 
+_SCRIPTS_APP = Path(__file__).resolve().parent / "vsl-term-swap" / "scripts"
+# só vale se a cópia do app estiver completa (um arquivo faltando = usa a da skill)
+SCRIPTS_DO_APP: Path | None = _SCRIPTS_APP if all(
+    (_SCRIPTS_APP / n).exists() for n in ("vsl.py", "backends.py", "potes.py", "visao.py",
+                                          "legtexto.py")) else None
+
+
+def registrar_scripts(env: "VslEnv") -> None:
+    """Anota em <config>/scripts_local.json quais scripts o app roda e se a
+    cópia que ficou na pasta da skill é igual ou diferente (só a comparação:
+    nada é copiado nem alterado lá). Serve para diagnosticar "atualizei e
+    continuou igual"."""
+    def marca(p: Path):
+        try:
+            return {"sha": hashlib.sha256(p.read_bytes()).hexdigest()[:16],
+                    "data": datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "bytes": p.stat().st_size}
+        except OSError:
+            return None
+    usados = SCRIPTS_DO_APP or (env.skill / "scripts")
+    info = {"versao_app": APP_VERSION, "skill": str(env.skill), "python": env.python,
+            "scripts_usados": str(usados), "arquivos": {}}
+    for n in ("vsl.py", "backends.py", "potes.py", "visao.py", "legtexto.py", "inverter.py"):
+        a, b = marca(usados / n), marca(env.skill / "scripts" / n)
+        info["arquivos"][n] = {"usado": a, "na_skill": b,
+                               "igual": bool(a and b and a["sha"] == b["sha"])}
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    (CFG_DIR / "scripts_local.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), "utf-8")
+
+# Sobe quando a transcrição/análise muda de um jeito que invalida as análises
+# guardadas (2 = transcrição sem "bola de neve" + frases emendadas repartidas).
+VSL_ANALISE_VERSAO = 2
+
 VSL_VOZES = {"Local": "local", "Local + HeyGen": "heygen"}
 VSL_VOZ_LABEL = {v: k for k, v in VSL_VOZES.items()}
 
@@ -3787,10 +3831,31 @@ class VslEnv:
         for c in ("ffmpeg", "ffprobe") + (() if WINDOWS else ("whisper-cli",)):
             if not shutil.which(c, path=caminho):
                 self.faltando.append(c)
+        if self.skill:
+            # os scripts que rodam fora da pasta da skill acham por aqui o
+            # FFmpeg privado e o ambiente dela
+            os.environ["VSL_SKILL_HOME"] = str(self.skill)
+            try:
+                registrar_scripts(self)
+            except Exception:
+                pass
 
     @property
     def ok(self) -> bool:
         return not self.faltando
+
+    @property
+    def scripts(self) -> Path:
+        """Pasta de onde os scripts da parte Local são rodados.
+
+        O ambiente Python (bibliotecas, modelo de voz) fica na pasta da skill,
+        que pode ser a do usuário em ~/.claude/skills. Os SCRIPTS são os que
+        vêm com o app, ao lado do app.py: assim uma atualização do app vale na
+        hora, em vez de continuar rodando uma cópia antiga que ficou na pasta
+        da skill. Sem a cópia do app, vale a da skill (como era antes)."""
+        if SCRIPTS_DO_APP is not None:
+            return SCRIPTS_DO_APP
+        return self.skill / "scripts"
 
     def setup_cmd(self) -> list[str]:
         raiz = self.skill or VSL_SKILL_DIRS[0]
@@ -4089,6 +4154,21 @@ def refazer_frases(srt: Path, words_json: Path) -> tuple[int, int]:
     return len(segs), len(saida)
 
 
+def avisos_de_sobras(work: Path) -> list[str]:
+    """Aviso (0 ou 1 linha) das menções do nome antigo que o plano deixou no
+    áudio, com os tempos — lido do sobras_nome.json que o plan grava."""
+    try:
+        sobras = json.loads((Path(work) / "sobras_nome.json").read_text("utf-8"))
+    except Exception:
+        return []
+    if not sobras:
+        return []
+    onde = ", ".join(fmt_time(float(x.get("t", 0))) for x in sobras[:10])
+    return [f"ATENÇÃO: {len(sobras)} menção(ões) do nome ANTIGO continuam no áudio "
+            f"(frase mantida com o áudio original): {onde}"
+            + (" …" if len(sobras) > 10 else "")]
+
+
 def _ler_relatorio_plano(work: Path) -> dict:
     """Resume o plan_report.md e os JSONs da etapa de plano."""
     out = {"segmentos": 0, "unidades": 0, "minutos": 0.0, "locutores": 1,
@@ -4105,6 +4185,10 @@ def _ler_relatorio_plano(work: Path) -> dict:
         out["duracao"] = float(pre.get("formato", {}).get("duration", 0) or 0)
     except Exception:
         pass
+    # menção do nome antigo que ficou para trás (frase mantida com o áudio
+    # original): é o primeiro aviso, o usuário precisa ver antes de gerar
+    for av in avisos_de_sobras(work):
+        out["avisos"].append(av)
     try:
         texto = (work / "plan_report.md").read_text("utf-8")
     except Exception:
@@ -4178,7 +4262,7 @@ class VslRunner:
 
     # -- execução ------------------------------------------------------------
     def _vsl(self, *args) -> list[str]:
-        return [self.env.python, str(self.env.skill / "scripts" / "vsl.py"),
+        return [self.env.python, str(self.env.scripts / "vsl.py"),
                 *args]
 
     def _exec(self, cmd: list[str], chave: str, parse=None) -> str:
@@ -4260,7 +4344,7 @@ class VslRunner:
         if self.music:
             script = ("import sys; sys.path.insert(0, %r); import backends; "
                       "backends.separate(%r, %r, %r)"
-                      % (str(self.env.skill / "scripts"), str(master),
+                      % (str(self.env.scripts), str(master),
                          str(self.work / "bg.wav"), str(self.work / "voice.wav")))
             self._exec([self.env.python, "-c", script], "separar")
         else:
@@ -4456,39 +4540,73 @@ class VslRunner:
                 "conta HeyGen (nome começa com “VSL ”). Apague na aba Voz ou no site.")
 
     def _voz_heygen_rodar(self, plano: dict, lotes: list, vozes: dict, vp: Path):
+        """Clona cada locutor e troca a voz dos lotes de frases no HeyGen.
+
+        Um locutor ou um lote que falha NÃO derruba os outros: antes, o erro
+        no 4º lote jogava fora os 3 que já tinham voltado convertidos e o
+        áudio inteiro saía com a voz local. Agora cada falha é tentada de
+        novo, anotada, e o que deu certo é adotado; só as frases do que falhou
+        ficam com a voz local."""
+        falhas = []
+
+        def anotar(oque: str, exc: Exception):
+            motivo = erro_amigavel(str(exc))
+            falhas.append(f"{oque}: {motivo}")
+            self.on_log(f"HeyGen: {oque} falhou ({motivo}) — essas frases ficam com a voz local")
+            try:
+                registrar_erro_cru({"evento": "vsl: acabamento de voz no HeyGen", "oque": oque,
+                                    "erro": str(exc)[:500]})
+            except Exception:
+                pass
+
         for v in plano.get("vozes") or []:
             spk = v["spk"]
             if not v.get("fonte"):
                 continue
-            vid = vozes.get(spk)
-            if vid:
-                try:
-                    if self.api.get_voice(vid)["status"] in ("failed", "deleted"):
+            try:
+                vid = vozes.get(spk)
+                if vid:
+                    try:
+                        if self.api.get_voice(vid)["status"] in ("failed", "deleted"):
+                            vid = None
+                    except Exception:
                         vid = None
-                except Exception:
-                    vid = None
-            if not vid:
-                self.on_log(f"clonando a voz “{spk}” no HeyGen "
-                            f"({v.get('segundos', 0):.0f} s de fala limpa)...")
-                asset = self.api.upload(v["fonte"])
-                vid = self.api.clone_voice(asset, f"VSL {self.nome[:34]} {spk}"[:60],
-                                           self.lang, sem_ruido=False)
-                vozes[spk] = vid
-                vp.write_text(json.dumps(vozes), "utf-8")
-            for _ in range(72):
-                if self.cancelado:
-                    raise JobCancelado()
-                st = self.api.get_voice(vid)
-                if st["status"] in ("active", "complete", "completed", "ready"):
-                    break
-                if st["status"] == "failed":
-                    vozes.pop(spk, None)
+                if not vid:
+                    self.on_log(f"clonando a voz “{spk}” no HeyGen "
+                                f"({v.get('segundos', 0):.0f} s de fala limpa)...")
+                    asset = repetir(lambda: self.api.upload(v["fonte"]))
+                    # uma chamada só: repetir um clone que "deu erro" pode criar duas vozes
+                    vid = self.api.clone_voice(asset, f"VSL {self.nome[:34]} {spk}"[:60],
+                                               self.lang, sem_ruido=False)
+                    vozes[spk] = vid
                     vp.write_text(json.dumps(vozes), "utf-8")
-                    raise RuntimeError(f"o HeyGen recusou o clone da voz “{spk}”: "
-                                       f"{st.get('motivo') or 'sem motivo informado'}")
-                time.sleep(5)
-            else:
-                raise RuntimeError("o clone de voz demorou demais para ficar pronto")
+                for _ in range(72):
+                    if self.cancelado:
+                        raise JobCancelado()
+                    st = self.api.get_voice(vid)
+                    if st["status"] in ("active", "complete", "completed", "ready"):
+                        break
+                    if st["status"] == "failed":
+                        raise RuntimeError(f"o HeyGen recusou o clone da voz “{spk}”: "
+                                           f"{st.get('motivo') or 'sem motivo informado'}")
+                    time.sleep(5)
+                else:
+                    raise RuntimeError("o clone de voz demorou demais para ficar pronto")
+            except JobCancelado:
+                raise
+            except Exception as exc:
+                anotar(f"clone da voz “{spk}”", exc)
+                ruim = vozes.pop(spk, None)
+                if ruim:                     # não fica voz de trabalho quebrada na conta
+                    try:
+                        self.api.delete_voice(ruim)
+                    except Exception:
+                        pass
+                try:
+                    vp.write_text(json.dumps(vozes), "utf-8")
+                except Exception:
+                    pass
+        feitos = 0
         for i, lote in enumerate(lotes, 1):
             if self.cancelado:
                 raise JobCancelado()
@@ -4497,13 +4615,29 @@ class VslRunner:
                 continue
             dur = lote["amostras"] / lote["sr"]
             self.on_log(f"HeyGen trocando a voz do lote {i} de {len(lotes)} "
-                        f"({dur:.0f} s de frases)...")
+                        f"({dur:.0f} s de frases, voz “{lote['spk']}”)...")
             self.on_progress((i - 1) / len(lotes))
-            asset = self.api.upload(lote["arquivo"])
-            r = self.api.convert_speech(vid, asset, False)
-            download(r["url"], lote["arquivo"][:-4] + ".conv.wav")
+            destino = lote["arquivo"][:-4] + ".conv.wav"
+            ok = False
+            try:
+                asset = repetir(lambda: self.api.upload(lote["arquivo"]))
+                # a troca de voz é cobrada: uma chamada só por lote (um erro de
+                # rede depois do pedido aceito repetido cobraria duas vezes)
+                r = self.api.convert_speech(vid, asset, False)
+                download(r["url"], destino)
+                ok = True
+            except JobCancelado:
+                raise
+            except Exception as exc:
+                anotar(f"lote {i} (voz “{lote['spk']}”)", exc)
+            feitos += ok
         self.on_progress(None)
+        if not feitos and falhas:
+            raise RuntimeError("nenhum lote voltou do HeyGen — " + "; ".join(falhas[:3]))
         self._exec(self._vsl("voz_adotar", str(self.work), "--lang", self.lang), "voz")
+        if falhas:
+            self.aviso_voz = (f"O HeyGen trocou a voz de {feitos} de {len(lotes)} lote(s). "
+                              f"Ficaram com a voz local: {'; '.join(falhas[:4])}.")
 
     def _finalizar(self):
         self._acabamento_voz()
@@ -4541,6 +4675,8 @@ class VslRunner:
             alertas.insert(0, self.aviso_voz_sobra)
         if self.aviso_voz:
             alertas.insert(0, self.aviso_voz)
+        for av in avisos_de_sobras(self.work):
+            alertas.insert(0, av)
         try:
             rv = json.loads((self.work / "hg" / "resultado.json").read_text("utf-8"))
             if self.voz_hg and not self.aviso_voz:
@@ -4700,7 +4836,7 @@ class DemucsRunner:
                     self.on_status(f"{rot}: separando voz e fundo (Demucs)...")
                     script = ("import sys; sys.path.insert(0, %r); import backends; "
                               "backends.separate(%r, %r, %r, progress=True)"
-                              % (str(self.env.skill / "scripts"), str(master),
+                              % (str(self.env.scripts), str(master),
                                  str(tmp / "fundo.wav"), str(tmp / "voz.wav")))
                     self._exec([self.env.python, "-c", script])
                 self.on_status(f"{rot}: gravando os arquivos...")
@@ -5264,32 +5400,44 @@ TIPO_PARA_CENA = {
     "esteira_fabrica": "Esteira de fábrica",
 }
 
-# (nome na tela, modelo, parâmetros, prompt) — o que funcionou nas VSLs de pote
+# (nome na tela, modelo, parâmetros, prompt) — o que funcionou nas VSLs de pote.
+# O prompt diz o que as PESSOAS e o PRODUTO fazem; a frase da câmera entra
+# depois (camera_do_original): é a câmera MEDIDA na cena original, e só na
+# falta dela a frase padrão de CAMERA_CENA.
 CENAS_VIDEO = {
     "Pessoa falando com o pote": (
         HF_VID_MODELO, dict(HF_VID_PARAMS),
-        "The person keeps the same pose and talks naturally to camera at normal "
-        "real-time speed (1x, not slow motion): head movement, blinking, lip "
-        "movement. The hand holding the bottle stays steady, label facing "
-        "camera, fingers never cover the label. Camera static."),
+        "The person keeps the same pose and position and talks naturally to the "
+        "camera at normal real-time speed (1x, not slow motion): small head "
+        "movements, blinking, natural lip movement, relaxed breathing. The hand "
+        "holding the product stays steady at the same height, label facing the "
+        "camera the whole time, fingers never slide over the label. The person "
+        "never looks down at, lifts, turns, shakes, opens or puts down the "
+        "product, and no other hand or object enters the frame."),
     "Mão segurando o pote": (
         HF_VID_MODELO, dict(HF_VID_PARAMS),
-        "Very subtle motion: the hand has a tiny natural breathing sway, keeping "
-        "exactly the same grip; bottle upright, label facing camera. Camera "
-        "locked off."),
+        "Very subtle motion only: the hand has a tiny natural breathing sway and "
+        "keeps exactly the same grip from the first to the last frame. The "
+        "product stays upright with its label facing the camera: it is never "
+        "turned, tilted, shaken, opened or put down, and no second hand enters "
+        "the frame. Everything in the background stays where it is."),
     "Produto parado": (
         HF_VID_MODELO, dict(HF_VID_PARAMS),
-        "Product shot. Slow cinematic camera push-in toward the bottles (about "
-        "5%) with very subtle parallax. Bottles perfectly still."),
+        "Product shot. Every product stands perfectly still exactly where it "
+        "is: none of them slides, rotates, tilts, falls or changes count. Only "
+        "light, reflections and soft background elements may shimmer very "
+        "gently."),
     "Celular / tela": (
         HF_VID_MODELO, dict(HF_VID_PARAMS),
-        "Phone held steady with a tiny natural hand sway. Screen content stays "
-        "completely static: no animation, no floating icons, no emojis."),
+        "The phone or screen is held steady with a tiny natural hand sway. The "
+        "screen content stays completely static and sharp: no scrolling, no "
+        "animation, no floating icons, no emojis, no new text."),
     "Cena com pessoas (geral)": (
         HF_VID_MODELO, dict(HF_VID_PARAMS),
-        "Natural subtle real-time motion of the people in the scene, same "
-        "positions and poses, nobody picks up, opens or moves the products. "
-        "Camera nearly static."),
+        "Natural subtle real-time motion of the people in the scene (breathing, "
+        "blinking, small head and hand movements), same positions and poses. "
+        "Nobody picks up, opens, turns or moves the products, nobody walks in "
+        "or out of the frame."),
     "Esteira de fábrica": (
         "seedance_2_5", {"mode": "omni_reference", "resolution": "1080p",
                          "generate_audio": False},
@@ -5305,6 +5453,52 @@ CENAS_VIDEO = {
         "Everything stays perfectly still. Very slow gentle camera push-in of "
         "about 5%."),
 }
+# câmera quando a cena original não pôde ser medida (None = o prompt da cena
+# já diz a câmera e ela não muda)
+CAMERA_CENA = {
+    "Pessoa falando com o pote": "Camera static.",
+    "Mão segurando o pote": "Camera locked off.",
+    "Produto parado": ("Slow cinematic camera push-in toward the products "
+                       "(about 5%) with very subtle parallax."),
+    "Celular / tela": "Camera static.",
+    "Cena com pessoas (geral)": "Camera nearly static.",
+    "Esteira de fábrica": None,
+    "Zoom lento (potes se mexem no Kling)": None,
+}
+
+
+def camera_do_original(mov) -> str:
+    """Frase da câmera a partir do movimento MEDIDO na cena original
+    (potes.py quadros → "mov"). "" quando não há medida confiável.
+
+    A VSL original quase sempre tem um zoom lento posto pelo editor; o vídeo
+    novo com a câmera parada (ou com um zoom inventado) destoava das cenas
+    vizinhas. O número é limitado: zoom forte deforma o rótulo no gerador."""
+    if not isinstance(mov, dict) or not mov.get("ok"):
+        return ""
+    try:
+        z = float(mov.get("zoom") or 0); dx = float(mov.get("dx") or 0); dy = float(mov.get("dy") or 0)
+    except (TypeError, ValueError):
+        return ""
+    partes = []
+    if z >= 1.5:
+        partes.append(f"one slow, steady push-in of about {min(10, max(2, round(z)))}%")
+    elif z <= -1.5:
+        partes.append(f"one slow, steady pull-back (zoom out) of about {min(10, max(2, round(-z)))}%")
+    # a imagem andou para a direita = a câmera foi para a esquerda
+    if abs(dx) >= 1.5 and abs(dx) >= abs(dy):
+        partes.append(f"a slow, steady drift to the {'left' if dx > 0 else 'right'} "
+                      f"(about {min(8, max(2, round(abs(dx))))}% of the frame)")
+    elif abs(dy) >= 1.5:
+        partes.append(f"a slow, steady drift {'upward' if dy > 0 else 'downward'} "
+                      f"(about {min(8, max(2, round(abs(dy))))}% of the frame)")
+    if not partes:
+        return ("Camera locked off on a tripod, completely static, exactly like the "
+                "original shot: no zoom, no pan, no shake.")
+    return ("Camera: " + " with ".join(partes) + " from the first to the last frame, exactly "
+            "like the original shot; no other camera movement, no shake.")
+
+
 CENA_PADRAO = "Mão segurando o pote"
 
 
@@ -5439,7 +5633,7 @@ class PotesLocal:
         `script`: potes.py (vídeo/legendas/montagem) ou visao.py (leitura de
         imagem pelo modelo local)."""
         self.json = None
-        cmd = [self.env.python, str(self.env.skill / "scripts" / script), *args]
+        cmd = [self.env.python, str(self.env.scripts / script), *args]
         env = dict(os.environ, PATH=vsl_path(), PYTHONUNBUFFERED="1",
                    PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
         flags = 0x08000000 if WINDOWS else 0
@@ -5778,7 +5972,11 @@ class PotesJanela(ctk.CTkToplevel):
         self.so_marc = ctk.CTkSwitch(f, text="  Mostrar só as marcadas", progress_color=ACCENT,
                                      command=self._desenhar_cenas)
         self.so_marc.pack(side="left")
-        self.cenas_info = self._txt(f, "", larg=600)
+        self._botao(f, "Marcar todas", lambda: self._marcar_todas(True), GLASS_3, 110).pack(
+            side="left", padx=(12, 4))
+        self._botao(f, "Desmarcar todas", lambda: self._marcar_todas(False), GLASS_3, 130).pack(
+            side="left", padx=(0, 4))
+        self.cenas_info = self._txt(f, "", larg=420)
         self.cenas_info.pack(side="left", padx=12)
         self.cenas_grade = ctk.CTkFrame(c, fg_color="transparent", height=4)
         self.cenas_grade.pack(fill="x", padx=14, pady=4)
@@ -5795,7 +5993,11 @@ class PotesJanela(ctk.CTkToplevel):
         f.pack(fill="x", padx=14, pady=(0, 4))
         self.img_btn = self._botao(f, "Gerar imagens", self._gerar_imagens, larg=230)
         self.img_btn.pack(side="left")
-        self.img_info = self._txt(f, "", larg=650)
+        self._botao(f, "Aprovar todas", lambda: self._aprovar_todas("img", True), GLASS_3, 120).pack(
+            side="left", padx=(8, 4))
+        self._botao(f, "Desmarcar todas", lambda: self._aprovar_todas("img", False), GLASS_3, 130).pack(
+            side="left")
+        self.img_info = self._txt(f, "", larg=430)
         self.img_info.pack(side="left", padx=10)
         self.img_grade = ctk.CTkFrame(c, fg_color="transparent", height=4)
         self.img_grade.pack(fill="x", padx=14, pady=(4, 12))
@@ -5811,8 +6013,20 @@ class PotesJanela(ctk.CTkToplevel):
                                          command=self._mudar_res)
         self.vid_res.set(self.estado.get("vid_res", "720p"))
         self.vid_res.pack(side="left", padx=8)
-        self.vid_info = self._txt(f, "", larg=650)
+        self._botao(f, "Aprovar todos", lambda: self._aprovar_todas("vid", True), GLASS_3, 120).pack(
+            side="left", padx=(0, 4))
+        self._botao(f, "Desmarcar todos", lambda: self._aprovar_todas("vid", False), GLASS_3, 130).pack(
+            side="left")
+        self.vid_info = self._txt(f, "", larg=330)
         self.vid_info.pack(side="left", padx=10)
+        f2 = ctk.CTkFrame(c, fg_color="transparent")
+        f2.pack(fill="x", padx=14, pady=(0, 2))
+        self._txt(f2, "Tipo de cena para todos os que ainda não foram gerados:", larg=360).pack(side="left")
+        self.cena_todos = ctk.CTkOptionMenu(f2, values=list(CENAS_VIDEO), width=240, height=26,
+                                            fg_color=GLASS_3, button_color=GLASS_3, text_color=TXT,
+                                            font=ctk.CTkFont(size=11), command=self._cena_para_todos)
+        self.cena_todos.set(CENA_PADRAO)
+        self.cena_todos.pack(side="left", padx=8)
         self.vid_grade = ctk.CTkFrame(c, fg_color="transparent", height=4)
         self.vid_grade.pack(fill="x", padx=14, pady=(4, 12))
 
@@ -6562,6 +6776,67 @@ class PotesJanela(ctk.CTkToplevel):
         self.cenas_info.configure(text=f"{len(marc)} de {len(P['planos'])} planos marcados · "
                                        f"{sum(p['t1'] - p['t0'] for p in marc):.0f} s com pote")
 
+    def _marcar_todas(self, valor: bool):
+        """Marca ou desmarca de uma vez as cenas que estão NA TELA (com "Mostrar
+        só as marcadas" ligado, são as marcadas; desligado, são todas)."""
+        if self.ocupado or not self._pasta_ok():
+            return
+        P = self._ler("planos.json")
+        if not P:
+            self._msg("Ache as cenas primeiro (passo 2).", RED)
+            return
+        na_tela = {cid for cid, _a in self._cenas_itens} or {p["id"] for p in P["planos"]}
+        if valor and len(na_tela) > 60 and not bool(self.so_marc.get()):
+            if not messagebox.askyesno(
+                    "Marcar todas", f"Marcar as {len(na_tela)} cenas do vídeo como cena de pote?\n\n"
+                    "Cada grupo marcado gera uma imagem e um vídeo no Higgsfield.", parent=self):
+                return
+        n = 0
+        for p_ in P["planos"]:
+            if p_["id"] in na_tela and bool(p_.get("pote")) != valor:
+                p_["pote"] = valor
+                n += 1
+        self._gravar("planos.json", P)
+        self._desenhar_cenas()
+        self._msg(f"{n} cena(s) {'marcada(s)' if valor else 'desmarcada(s)'}.", GREEN)
+
+    def _aprovar_todas(self, tipo: str, valor: bool):
+        """Aprova (ou tira a aprovação de) todas as imagens ou todos os vídeos
+        prontos, de uma vez — antes era um clique por cartão."""
+        if self.ocupado:
+            return
+        n = 0
+        for g, d in self.grupos.items():
+            if tipo == "img":
+                if d.get("img") and bool(d.get("img_ok")) != valor:
+                    d["img_ok"] = valor
+                    if not valor:
+                        d["aprovado"] = False
+                    n += 1
+            elif d.get("img_ok") and d.get("video") and bool(d.get("aprovado")) != valor:
+                d["aprovado"] = valor
+                n += 1
+        self._salvar()
+        self._desenhar_imagens()
+        self._desenhar_videos()
+        oque = "imagem(ns)" if tipo == "img" else "vídeo(s)"
+        self._msg(f"{n} {oque} {'aprovado(s)' if valor else 'sem aprovação'}.", GREEN)
+
+    def _cena_para_todos(self, v: str):
+        """O mesmo tipo de cena (modelo + movimento) em todos os vídeos que
+        ainda não foram gerados."""
+        if self.ocupado or v not in CENAS_VIDEO:
+            return
+        n = 0
+        for g, d in self.grupos.items():
+            if d.get("img_ok") and not d.get("video") and d.get("cena") != v:
+                d["cena"] = v
+                d["cena_manual"] = True
+                n += 1
+        self._salvar()
+        self._desenhar_videos()
+        self._msg(f"Tipo de cena trocado em {n} vídeo(s) ainda não gerado(s).", GREEN)
+
     def _confirmar_cenas(self):
         if not self._pasta_ok():
             return
@@ -6886,7 +7161,11 @@ class PotesJanela(ctk.CTkToplevel):
 
     def _params_video(self, g):
         d = self.grupos[g]
-        modelo, extra, prompt = CENAS_VIDEO.get(d.get("cena") or CENA_PADRAO, CENAS_VIDEO[CENA_PADRAO])
+        cena = d.get("cena") if d.get("cena") in CENAS_VIDEO else CENA_PADRAO
+        modelo, extra, prompt = CENAS_VIDEO[cena]
+        cam = CAMERA_CENA.get(cena)
+        if cam is not None:                 # None: a cena já tem a câmera dela
+            prompt = prompt + " " + (camera_do_original(d.get("mov")) or cam)
         p = {"model": modelo, "aspect_ratio": "9:16", "duration": self._duracao_video(g, modelo),
              "prompt": prompt + SUFIXO_VIDEO,
              "medias": [{"value": d.get("img_job", ""), "role": "start_image"}]}
@@ -7039,29 +7318,23 @@ class PotesJanela(ctk.CTkToplevel):
         cob = sum(1 for r in rs if r.get("cobrir"))
         self.leg_info.configure(text=f"{len(L['blocos'])} legendas no vídeo · {len(rs)} serão refeitas "
                                      f"({cob} com o nome antigo fora das cenas de pote)")
-        lin = ctk.CTkFrame(self.estilo_box, fg_color="transparent")
-        lin.pack(fill="x")
-        ctk.CTkLabel(lin, text="Fonte", text_color=TXT_DIM, font=ctk.CTkFont(size=11)).pack(side="left")
-        om = ctk.CTkOptionMenu(lin, values=L.get("fontes") or [e["fonte"]], width=190, height=28,
-                               fg_color=GLASS_3, button_color=GLASS_3, text_color=TXT,
-                               command=lambda v: self._estilo("fonte", v))
-        om.set(e["fonte"])
-        om.pack(side="left", padx=6)
-        for rot, chave, passo in (("Tamanho", "tamanho", 4), ("Contorno", "contorno", 1),
-                                  ("Altura", "cy_ajuste", 10)):
-            ctk.CTkLabel(lin, text=rot, text_color=TXT_DIM, font=ctk.CTkFont(size=11)).pack(side="left", padx=(12, 4))
-            ctk.CTkButton(lin, text="−", width=28, height=28, fg_color=GLASS_3, hover_color=BORDER,
-                          text_color=TXT, command=lambda c=chave, p=passo: self._estilo(c, -p, True)).pack(side="left")
-            ctk.CTkLabel(lin, text=str(int(e.get(chave, 0))), text_color=TXT, width=36,
-                         font=ctk.CTkFont(size=11)).pack(side="left")
-            ctk.CTkButton(lin, text="+", width=28, height=28, fg_color=GLASS_3, hover_color=BORDER,
-                          text_color=TXT, command=lambda c=chave, p=passo: self._estilo(c, p, True)).pack(side="left")
-        sw = ctk.CTkSwitch(lin, text="  Sombra", progress_color=ACCENT,
-                           command=lambda: self._estilo("sombra", bool(sw.get())))
-        if e.get("sombra"):
-            sw.select()
-        sw.pack(side="left", padx=12)
-        muda = [r for r in rs if r.get("texto") != r.get("original")]
+        # A legenda refeita copia a ORIGINAL: fonte, tamanho, contorno, sombra,
+        # cor, caixa de fundo e número de linhas são medidos no vídeo. Não há o
+        # que personalizar (pedido do usuário): os botões de fonte/tamanho/
+        # contorno/altura/sombra saíram daqui.
+        caixas = sum(1 for b_ in L.get("blocos", []) if (b_.get("estilo") or {}).get("caixa"))
+        resumo = (f"Estilo copiado da legenda original: {e.get('fonte', '?')} · {int(e.get('tamanho', 0))} px · "
+                  f"contorno {int(e.get('contorno', 0))} px · "
+                  f"{'com sombra' if e.get('sombra') else 'sem sombra'} · "
+                  f"até {int(e.get('max_linhas', 2))} linha(s)"
+                  + (f" · {caixas} legenda(s) com caixa de fundo" if caixas else "")
+                  + ". O texto vem do que é falado no áudio.")
+        self._txt(self.estilo_box, resumo, TXT, 12, larg=980).pack(anchor="w")
+        sobras = L.get("sobras_nome") or []
+        if sobras:
+            self._txt(self.estilo_box, f"ATENÇÃO: o nome antigo continua em {len(sobras)} legenda(s): "
+                      + " | ".join(sobras[:4]), RED, 12, larg=980).pack(anchor="w", pady=(4, 0))
+        muda = [r for r in rs if r.get("mudou", r.get("texto") != r.get("original"))]
         if muda:
             self._txt(self.estilo_box, f"Legendas com o nome trocado ({len(muda)}) — confira:",
                       TXT, 12).pack(anchor="w", pady=(10, 2))
@@ -7161,6 +7434,7 @@ class Job:
     bar: object = field(default=None, repr=False)
     pct_lbl: object = field(default=None, repr=False)
     web_btn: object = field(default=None, repr=False)
+    inv_btn: object = field(default=None, repr=False)   # "Desinverter" (foto invertida)
     bar_anim: bool = False
     cancelled: bool = False
     enviado: bool = False          # o vídeo já foi pedido (a HeyGen já cobra)
@@ -9028,6 +9302,14 @@ class App(ctk.CTk):
         imgs = [p for p in paths if Path(p).suffix.lower() in IMG_EXT]
         auds = [p for p in paths if Path(p).suffix.lower() in AUD_EXT]
         vsl = [p for p in paths if Path(p).suffix.lower() in VSL_EXT]
+        if kind in ("inv_foto", "inv_video") or (kind == "any" and self.view == "inverter"):
+            filmes = [p for p in paths if Path(p).suffix.lower() in (".mp4", ".mov", ".m4v", ".webm")]
+            if hasattr(self, "inverter_view"):
+                if imgs and kind != "inv_video":
+                    self._inv_set_foto(imgs[0])
+                elif filmes and kind != "inv_foto":
+                    self._inv_set_video(filmes[0])
+            return
         if kind == "vsl" and vsl:
             self._vsl_set_src(vsl[0])
             return
@@ -9210,7 +9492,8 @@ class App(ctk.CTk):
         nav = ctk.CTkFrame(bar, fg_color="transparent")
         nav.pack(side="left", fill="y", padx=(6, 0))
         grupos = (
-            (("estudio", "Estúdio", "spark"), ("voz", "Voz", "wand"),
+            (("estudio", "Estúdio", "spark"), ("inverter", "Inverter", "photo"),
+             ("voz", "Voz", "wand"),
              ("traduzir", "Traduzir", "globe"), ("limpar", "Limpar fala", "scissors"),
              ("fila", "Fila", "film"), ("uso", "Consumo", "coins")),
             (("vsl", "VSL", "replace"), ("legenda", "Legenda", "captions"),
@@ -12237,6 +12520,444 @@ class App(ctk.CTk):
     # ---------------------------------------------------------------------
     #  Fila e Consumo
     # ---------------------------------------------------------------------
+    # ---------------------------------------------------------------------
+    #  Inverter imagem (foto em negativo para a HeyGen, vídeo de volta)
+    # ---------------------------------------------------------------------
+    # A HeyGen gera um vídeo melhor quando recebe a foto em NEGATIVO com só os
+    # olhos e a boca em cores normais; depois o vídeo gerado é desinvertido
+    # aqui. Tudo roda neste computador (inverter.py), com as bibliotecas numa
+    # pasta própria (<config>/inverter-libs): nada é instalado no ambiente do
+    # app nem no da parte Local.
+    def _build_inverter_view(self):
+        self.inverter_view = ctk.CTkFrame(self.stage, fg_color="transparent")
+        v = self.inverter_view
+        self.inv_foto = ""
+        self.inv_img = ""               # imagem invertida pronta
+        self.inv_video = ""
+        self.inv_final = ""
+        self.inv_ocupado = False
+        self.inv_proc = None
+        self._inv_thumbs = []
+
+        topo = self._card(v)
+        topo.pack(fill="x", pady=4)
+        th = ctk.CTkFrame(topo, fg_color="transparent")
+        th.pack(fill="x", padx=14, pady=(10, 2))
+        IconLabel(th, "photo", "Foto invertida → HeyGen → vídeo final", size=17,
+                  fsize=13).pack(side="left")
+        self._hint(topo, "A foto vai para a HeyGen em negativo, só com os olhos e a "
+                         "boca em cores normais: o vídeo gerado sai com mais "
+                         "qualidade. Depois o app devolve as cores normais ao "
+                         "vídeo. São 3 passos. Os passos 1 e 3 rodam neste "
+                         "computador e não gastam crédito.").pack(
+            anchor="w", fill="x", padx=14, pady=(0, 12))
+
+        # 1. imagem invertida
+        card, _head = self._step_card("1", "photo", "Gerar a imagem invertida", parent=v,
+                                      hint="A partir de uma foto normal, já tratada")
+        drop, self.inv_foto_nome, self.inv_foto_meta, self.inv_foto_prev = self._drop_row(
+            card, "photo", "Nenhuma foto escolhida",
+            "Arraste a foto aqui, ou escolha um arquivo PNG, JPG ou WEBP"
+            if self.dnd_ok else "PNG, JPG ou WEBP",
+            "Escolher foto", self._inv_pick_foto, ic_btn="photo")
+        self._bind_drop(drop, "inv_foto")
+        self._hint(card, "A foto certa faz toda a diferença: rosto de frente, dentes "
+                         "à mostra (sorriso aberto), olhos bem abertos, rosto inteiro "
+                         "sem nada na frente, imagem nítida e bem iluminada. Olho "
+                         "fechado, boca fechada ou foto borrada: troque de foto.",
+                   margem=230).pack(anchor="w", fill="x", padx=14, pady=(0, 8))
+        acao = ctk.CTkFrame(card, fg_color="transparent")
+        acao.pack(fill="x", padx=14, pady=(0, 10))
+        self.inv_img_btn = ctk.CTkButton(
+            acao, text="  Gerar imagem invertida", image=icon("arrow", 16, INK),
+            compound="right", height=36, width=230, corner_radius=R_CTRL,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=INK,
+            font=ctk.CTkFont(size=13, weight="bold"), command=self._inv_gerar_imagem)
+        self.inv_img_btn.pack(side="left")
+        self.inv_img_status = self._hint(acao, "", margem=480)
+        self.inv_img_status.pack(side="left", padx=12)
+        self.inv_res = ctk.CTkFrame(card, fg_color="transparent")     # aparece quando fica pronta
+        self.inv_res_a = ctk.CTkLabel(self.inv_res, text="", width=120, height=120,
+                                      fg_color=GLASS_3, corner_radius=R_CTRL)
+        self.inv_res_a.pack(side="left", padx=(14, 6), pady=(0, 12))
+        self.inv_res_b = ctk.CTkLabel(self.inv_res, text="", width=120, height=120,
+                                      fg_color=GLASS_3, corner_radius=R_CTRL)
+        self.inv_res_b.pack(side="left", padx=6, pady=(0, 12))
+        lado = ctk.CTkFrame(self.inv_res, fg_color="transparent")
+        lado.pack(side="left", padx=12, pady=(0, 12))
+        self.inv_res_txt = ctk.CTkLabel(lado, text="", text_color=TXT_DIM, anchor="w",
+                                        justify="left", font=ctk.CTkFont(size=11))
+        self.inv_res_txt.pack(anchor="w", pady=(0, 8))
+        ctk.CTkButton(lado, text="  Usar no HeyGen", image=icon("arrow", 15, INK),
+                      compound="right", height=34, width=190, corner_radius=R_CTRL,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=INK,
+                      font=ctk.CTkFont(size=13, weight="bold"),
+                      command=self._inv_usar_no_heygen).pack(anchor="w")
+        ctk.CTkButton(lado, text=" Abrir pasta", image=icon("folder", 12, TXT),
+                      compound="left", height=26, width=120, fg_color=GLASS_2,
+                      hover_color=GLASS_3, text_color=TXT, font=ctk.CTkFont(size=11),
+                      command=lambda: self.inv_img and open_in_finder(
+                          str(Path(self.inv_img).parent))).pack(anchor="w", pady=(6, 0))
+
+        # 2. vídeo na HeyGen
+        card, _head = self._step_card("2", "film", "Gerar o vídeo na HeyGen", parent=v,
+                                      hint="No Estúdio, com a imagem invertida como foto")
+        self._hint(card, "“Usar no HeyGen” abre o Estúdio já com a imagem invertida "
+                         "como foto: escolha o áudio e gere o vídeo normalmente. "
+                         "Quando ele ficar pronto, a Fila mostra o botão "
+                         "“Desinverter” nesse vídeo.", margem=230).pack(
+            anchor="w", fill="x", padx=14, pady=(2, 12))
+
+        # 3. desinverter
+        card, _head = self._step_card("3", "refresh", "Desinverter o vídeo", parent=v,
+                                      hint="Volta as cores ao normal, mantendo olhos e boca")
+        drop, self.inv_vid_nome, self.inv_vid_meta, _p = self._drop_row(
+            card, "film", "Nenhum vídeo escolhido",
+            "Arraste aqui o vídeo que saiu da HeyGen (MP4 ou MOV), ou use o botão "
+            "“Desinverter” da Fila" if self.dnd_ok else "MP4 ou MOV",
+            "Escolher vídeo", self._inv_pick_video, ic_btn="film")
+        self._bind_drop(drop, "inv_video")
+        acao = ctk.CTkFrame(card, fg_color="transparent")
+        acao.pack(fill="x", padx=14, pady=(0, 8))
+        self.inv_vid_btn = ctk.CTkButton(
+            acao, text="  Desinverter vídeo", image=icon("arrow", 16, INK),
+            compound="right", height=36, width=200, corner_radius=R_CTRL,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=INK,
+            font=ctk.CTkFont(size=13, weight="bold"), command=self._inv_desinverter)
+        self.inv_vid_btn.pack(side="left")
+        self.inv_cancel_btn = ctk.CTkButton(
+            acao, text="  Cancelar", image=icon("x", 12, TXT_DIM), compound="left",
+            height=36, width=110, corner_radius=R_CTRL, fg_color=GLASS_2,
+            hover_color=RED, text_color=TXT_DIM, command=self._inv_cancelar)
+        self.inv_vid_status = self._hint(acao, "", margem=520)
+        self.inv_vid_status.pack(side="left", padx=12)
+        self.inv_bar = ctk.CTkProgressBar(card, height=6, corner_radius=3,
+                                          fg_color=GLASS_3, progress_color=ACCENT)
+        self.inv_bar.set(0)
+        self.inv_bar.pack(fill="x", padx=14, pady=(2, 10))
+        fim = ctk.CTkFrame(card, fg_color="transparent")
+        fim.pack(fill="x", padx=14, pady=(0, 12))
+        self.inv_abrir_btn = ctk.CTkButton(
+            fim, text=" Abrir vídeo final", image=icon("play", 12, TXT), compound="left",
+            height=28, width=150, fg_color=GLASS_2, hover_color=GLASS_3, text_color=TXT,
+            font=ctk.CTkFont(size=11), command=lambda: self._inv_abrir(self.inv_final))
+        self.inv_pasta_btn = ctk.CTkButton(
+            fim, text=" Abrir pasta", image=icon("folder", 12, TXT), compound="left",
+            height=28, width=120, fg_color=GLASS_2, hover_color=GLASS_3, text_color=TXT,
+            font=ctk.CTkFont(size=11),
+            command=lambda: self.inv_final and open_in_finder(str(Path(self.inv_final).parent)))
+
+    # -- arquivos --------------------------------------------------------------
+    def _inv_pick_foto(self):
+        p = filedialog.askopenfilename(
+            title="Foto para inverter",
+            filetypes=[("Imagens", " ".join(f"*{e}" for e in IMG_EXT))])
+        if p:
+            self._inv_set_foto(p)
+
+    def _inv_miniatura(self, caminho: str, lado: int):
+        try:
+            from PIL import Image
+            im = Image.open(caminho)
+            w, h = im.size
+            k = lado / max(w, h)
+            mini = im.convert("RGB").resize((max(1, int(w * k)), max(1, int(h * k))))
+            try:
+                return photo_from_pil(mini), (w, h)
+            except tk.TclError:
+                return photo_from_pil(mini, master=self), (w, h)
+        except Exception:
+            return None, None
+
+    def _inv_set_foto(self, p: str):
+        if self.inv_ocupado:
+            return
+        self.inv_foto = p
+        self.inv_img = ""
+        self.inv_res.pack_forget()
+        self.inv_foto_nome.configure(text=Path(p).name)
+        mini, tam = self._inv_miniatura(p, 48)
+        if mini is not None:
+            self._inv_foto_pv = mini
+            self.inv_foto_prev.configure(image=mini, text="")
+            self.inv_foto_meta.configure(text=f"{tam[0]}×{tam[1]} px")
+        else:
+            self.inv_foto_meta.configure(text="Prévia indisponível")
+        aviso = ""
+        if Path(p).stem.lower().endswith("_invertida"):
+            aviso = "Esta já parece ser uma imagem invertida: escolha a foto normal."
+        self.inv_img_status.configure(text=aviso, text_color=AMBER)
+
+    def _inv_pick_video(self):
+        p = filedialog.askopenfilename(
+            title="Vídeo da HeyGen (feito com a foto invertida)",
+            filetypes=[("Vídeo", "*.mp4 *.mov *.m4v *.webm")])
+        if p:
+            self._inv_set_video(p)
+
+    def _inv_set_video(self, p: str):
+        if self.inv_ocupado:
+            return
+        self.inv_video = p
+        self.inv_final = ""
+        self.inv_vid_nome.configure(text=Path(p).name)
+        try:
+            self.inv_vid_meta.configure(text=f"{os.path.getsize(p) / 1e6:.1f} MB  ·  "
+                                             f"{Path(p).parent}")
+        except OSError:
+            self.inv_vid_meta.configure(text=str(Path(p).parent))
+        self.inv_bar.set(0)
+        self.inv_abrir_btn.pack_forget(); self.inv_pasta_btn.pack_forget()
+        aviso = ""
+        if Path(p).stem.lower().endswith("_final"):
+            aviso = "Este já parece ser um vídeo final (desinvertido)."
+        self.inv_vid_status.configure(text=aviso, text_color=AMBER)
+
+    @staticmethod
+    def _inv_abrir(caminho: str):
+        if not caminho or not os.path.exists(caminho):
+            return
+        try:
+            if WINDOWS:
+                os.startfile(caminho)                    # noqa: S606
+            elif MACOS:
+                subprocess.Popen(["open", caminho])
+            else:
+                subprocess.Popen(["xdg-open", caminho])
+        except Exception:
+            open_in_finder(str(Path(caminho).parent))
+
+    # -- processo local ---------------------------------------------------------
+    @staticmethod
+    def _inv_python() -> str:
+        exe = Path(sys.executable)
+        if WINDOWS:
+            cand = exe.with_name("python.exe")           # pythonw não tem saída de texto
+            if cand.exists():
+                return str(cand)
+        return str(exe)
+
+    @staticmethod
+    def _inv_env(libs: Path) -> dict:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(libs)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env.pop("PYTHONHOME", None)
+        return env
+
+    def _inv_preparar(self, on_msg) -> Path:
+        """Garante as bibliotecas do inversor (só na primeira vez). Bloqueia."""
+        script = _SCRIPTS_APP / "inverter.py"
+        if not script.exists():
+            raise RuntimeError("o arquivo inverter.py não está na pasta do app: "
+                               "reinstale ou atualize o app")
+        libs = CFG_DIR / "inverter-libs"
+        marca = libs / "pronto.txt"
+        py = self._inv_python()
+        if marca.exists():
+            return libs
+        on_msg("Preparando o inversor (só na primeira vez, 1 a 3 minutos)…")
+        libs.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run([py, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                            "--upgrade", "--target", str(libs), "mediapipe"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", **opcoes_processo())
+        if r.returncode != 0:
+            fim = " | ".join((r.stderr or r.stdout or "").strip().splitlines()[-3:])
+            registrar_erro_cru({"onde": "inverter: instalar", "erro": (r.stderr or r.stdout or "")[-3000:]})
+            raise RuntimeError("não deu para instalar o que o inversor precisa "
+                               f"(precisa de internet na primeira vez): {fim[:220]}")
+        on_msg("Conferindo o inversor…")
+        r = subprocess.run([py, str(script), "teste"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=self._inv_env(libs),
+                           **opcoes_processo())
+        if r.returncode != 0 or "OK" not in (r.stdout or ""):
+            fim = " | ".join(((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-3:])
+            registrar_erro_cru({"onde": "inverter: teste", "erro": ((r.stderr or "") + (r.stdout or ""))[-3000:]})
+            raise RuntimeError(f"o inversor não abriu neste computador: {fim[:220]}")
+        marca.write_text(APP_VERSION, "utf-8")
+        return libs
+
+    def _inv_rodar(self, args: list, on_prog) -> tuple:
+        """Roda o inverter.py e devolve (arquivo de saída, avisos). Bloqueia."""
+        libs = self._inv_preparar(lambda t: on_prog(None, t))
+        cmd = [self._inv_python(), str(_SCRIPTS_APP / "inverter.py"), *args]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace",
+                             env=self._inv_env(libs), **opcoes_processo())
+        self.inv_proc = p
+        saida, falha, avisos, resto = "", "", [], []
+        try:
+            for linha in p.stdout:
+                linha = linha.rstrip("\r\n")
+                if linha.startswith("PROG "):
+                    try:
+                        _t, f, txt = linha.split(" ", 2)
+                        on_prog(float(f), txt)
+                    except ValueError:
+                        pass
+                elif linha.startswith("OK "):
+                    saida = linha[3:].strip()
+                elif linha.startswith("ERRO "):
+                    falha = linha[5:].strip()
+                elif linha.startswith("AVISO "):
+                    avisos.append(linha[6:].strip())
+                elif linha.strip():
+                    resto.append(linha)
+                    del resto[:-25]
+        finally:
+            p.wait()
+            self.inv_proc = None
+        if getattr(self, "_inv_cancelado", False):
+            raise RuntimeError("cancelado")
+        if falha:
+            raise RuntimeError(falha)
+        if p.returncode != 0 or not saida:
+            registrar_erro_cru({"onde": "inverter: " + " ".join(args[:1]), "erro": "\n".join(resto)[-3000:]})
+            raise RuntimeError("o inversor parou sem terminar"
+                               + (f": {resto[-1][:160]}" if resto else ""))
+        return saida, avisos
+
+    def _inv_ocupar(self, on: bool, video: bool = False):
+        self.inv_ocupado = on
+        self.inv_img_btn.configure(state="disabled" if on else "normal")
+        self.inv_vid_btn.configure(state="disabled" if on else "normal")
+        if on and video:
+            self.inv_cancel_btn.pack(side="left", padx=(8, 0), after=self.inv_vid_btn)
+        else:
+            self.inv_cancel_btn.pack_forget()
+
+    # -- passo 1 -----------------------------------------------------------------
+    def _inv_gerar_imagem(self):
+        if self.inv_ocupado:
+            return
+        if not self.inv_foto or not os.path.exists(self.inv_foto):
+            self.inv_img_status.configure(text="Escolha a foto primeiro.", text_color=AMBER)
+            return
+        foto = self.inv_foto
+        self._inv_cancelado = False
+        self._inv_ocupar(True)
+        self.inv_res.pack_forget()
+        self.inv_img_status.configure(text="Analisando o rosto…", text_color=TXT_DIM)
+
+        def prog(_f, txt):
+            self.after(0, lambda: self.inv_img_status.configure(text=txt, text_color=TXT_DIM))
+
+        def trabalho():
+            try:
+                saida, _av = self._inv_rodar(["imagem", "--foto", foto], prog)
+                self.after(0, lambda: self._inv_imagem_pronta(foto, saida))
+            except Exception as e:
+                msg = str(e) or type(e).__name__
+                self.after(0, lambda: (self._inv_ocupar(False), self.inv_img_status.configure(
+                    text=msg[:300], text_color=RED)))
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def _inv_imagem_pronta(self, foto: str, saida: str):
+        self._inv_ocupar(False)
+        self.inv_img = saida
+        self.inv_img_status.configure(text="Imagem invertida pronta.", text_color=GREEN)
+        a, _t = self._inv_miniatura(foto, 116)
+        b, _t = self._inv_miniatura(saida, 116)
+        self._inv_thumbs = [a, b]
+        if a is not None:
+            self.inv_res_a.configure(image=a, text="")
+        if b is not None:
+            self.inv_res_b.configure(image=b, text="")
+        self.inv_res_txt.configure(
+            text=f"Salva ao lado da foto:\n{Path(saida).name}\n"
+                 "Olhos e boca normais, o resto em negativo.")
+        self.inv_res.pack(fill="x")
+        self.after(60, self._ajustar_rolagem)
+
+    def _inv_usar_no_heygen(self):
+        if not self.inv_img or not os.path.exists(self.inv_img):
+            return
+        try:
+            self.origem_group.set("Foto nova")
+            self._trocar_origem_avatar("Foto nova")
+        except Exception:
+            pass
+        self._set_photo(self.inv_img)
+        self._show_view("estudio")
+        self._say("Imagem invertida colocada como foto. Escolha o áudio e gere o vídeo.")
+
+    # -- passo 3 -----------------------------------------------------------------
+    def _inv_desinverter_job(self, job):
+        """Botão "Desinverter" da Fila: abre o passo 3 com o vídeo e já começa."""
+        if not job.out_path or not os.path.exists(job.out_path):
+            self._say("O vídeo ainda não está na pasta.", err=True)
+            return
+        self._show_view("inverter")
+        if self.inv_ocupado:
+            self._say("O inversor está ocupado: espere terminar.", err=True)
+            return
+        self._inv_set_video(job.out_path)
+        self._inv_desinverter()
+
+    def _inv_desinverter(self):
+        if self.inv_ocupado:
+            return
+        if not self.inv_video or not os.path.exists(self.inv_video):
+            self.inv_vid_status.configure(text="Escolha o vídeo primeiro.", text_color=AMBER)
+            return
+        video = self.inv_video
+        try:
+            ff = FF.exe()
+        except Exception as e:
+            self.inv_vid_status.configure(text=f"Não achei o ffmpeg: {erro_curto(e)}", text_color=RED)
+            return
+        self._inv_cancelado = False
+        self._inv_ocupar(True, video=True)
+        self.inv_abrir_btn.pack_forget(); self.inv_pasta_btn.pack_forget()
+        self.inv_bar.set(0)
+        self.inv_vid_status.configure(text="Analisando o rosto…", text_color=TXT_DIM)
+
+        def prog(f, txt):
+            def ui():
+                self.inv_vid_status.configure(text=txt, text_color=TXT_DIM)
+                if f is not None:
+                    self.inv_bar.set(f)
+            self.after(0, ui)
+
+        def trabalho():
+            try:
+                saida, avisos = self._inv_rodar(["video", "--video", video, "--ffmpeg", ff], prog)
+                self.after(0, lambda: self._inv_video_pronto(saida, avisos))
+            except Exception as e:
+                msg = str(e) or type(e).__name__
+                cancelou = msg == "cancelado"
+
+                def ui():
+                    self._inv_ocupar(False)
+                    self.inv_bar.set(0)
+                    self.inv_vid_status.configure(
+                        text="Cancelado." if cancelou else msg[:300],
+                        text_color=TXT_DIM if cancelou else RED)
+                self.after(0, ui)
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def _inv_cancelar(self):
+        self._inv_cancelado = True
+        p = self.inv_proc
+        if p is not None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    def _inv_video_pronto(self, saida: str, avisos: list):
+        self._inv_ocupar(False)
+        self.inv_final = saida
+        self.inv_bar.set(1)
+        txt = f"Pronto: {Path(saida).name} (mesma pasta do vídeo, com o áudio original)."
+        if avisos:
+            txt += " Atenção: " + avisos[0]
+        self.inv_vid_status.configure(text=txt, text_color=AMBER if avisos else GREEN)
+        self.inv_abrir_btn.pack(side="left")
+        self.inv_pasta_btn.pack(side="left", padx=8)
+
     def _build_queue_view(self):
         self.queue_view = ctk.CTkFrame(self.stage, fg_color="transparent")
         self.q_frame = ctk.CTkFrame(self.queue_view, fg_color="transparent")
@@ -12554,6 +13275,8 @@ class App(ctk.CTk):
                   self.trad_view, self.limpa_view]
         if hasattr(self, "help_view"):
             vistas.append(self.help_view)     # só existe depois da 1ª abertura
+        if hasattr(self, "inverter_view"):
+            vistas.append(self.inverter_view)  # idem
         for w in vistas:
             w.pack_forget()
         # os botões de vídeo só fazem sentido no Estúdio
@@ -12564,6 +13287,8 @@ class App(ctk.CTk):
             self.gen_btn.pack_forget()
             self.queue_btn.pack_forget()
         titulos = {"estudio": ("Estúdio", "foto + áudio → vídeo"),
+                   "inverter": ("Inverter imagem",
+                                "foto em negativo para a HeyGen → vídeo de volta às cores"),
                    "voz": ("Voz", "texto → áudio, ou troca a voz de um áudio pronto"),
                    "traduzir": ("Traduzir", "vídeo pronto em outro idioma"),
                    "limpar": ("Limpar fala", "tira vícios de fala e pausas"),
@@ -12576,7 +13301,7 @@ class App(ctk.CTk):
         t, s = titulos.get(key, ("", ""))
         self.head_title.configure(text=t.upper())
         self.head_sub.configure(text=s)
-        local = key in ("vsl", "legenda", "demucs")
+        local = key in ("vsl", "legenda", "demucs", "inverter")
         self.head_kick.configure(
             text="LOCAL  ·  RODA NESTE COMPUTADOR  ·  NÃO GASTA CRÉDITO" if local
             else "D1 AVATAR CREATOR" if key == "ajuda"
@@ -12597,6 +13322,12 @@ class App(ctk.CTk):
                 self._trad_carregar_idiomas()
         elif key == "limpar":
             self.limpa_view.pack(fill="x", pady=4)
+        elif key == "inverter":
+            if not hasattr(self, "inverter_view"):
+                self._build_inverter_view()
+                self._registrar_wraps(self.inverter_view)
+                self.after(100, self._aplicar_wraps)
+            self.inverter_view.pack(fill="x", pady=4)
         elif key == "vsl":
             self.vsl_view.pack(fill="x", pady=4)
         elif key == "demucs":
@@ -13912,6 +14643,12 @@ class App(ctk.CTk):
                 if self.tts_group.get() == "Turbo grátis" else
                 "Cada prévia gasta crédito; o valor e a duração reais aparecem "
                 "ao terminar.", text_color=TXT_DIM)
+            return
+        if self.view == "inverter":
+            self._linha_custo("")
+            self.toast.configure(text="Inverter e desinverter rodam neste computador "
+                                      "e não gastam crédito. Só o vídeo na HeyGen "
+                                      "(Estúdio) gasta.", text_color=TXT_DIM)
             return
         if self.view == "vsl":
             self._linha_custo("")
@@ -15282,6 +16019,15 @@ class App(ctk.CTk):
             text_color=TXT_DIM, font=ctk.CTkFont(size=11),
             command=lambda: self._cancelar(job))
         job.cancel_btn.pack(pady=(0, 3))
+        # vídeo feito com a foto em negativo (aba Inverter): quando fica pronto
+        # ganha o botão que devolve as cores normais
+        if Path(str(job.photo)).stem.lower().endswith("_invertida"):
+            job.inv_btn = ctk.CTkButton(
+                lado, text=" Desinverter", image=icon("refresh", 12, INK),
+                compound="left", width=118, height=25, fg_color=ACCENT,
+                hover_color=ACCENT_HOVER, text_color=INK,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda: self._inv_desinverter_job(job))
         job.row = (row, st, btn, ic)
 
     def _tick(self):
@@ -15376,6 +16122,9 @@ class App(ctk.CTk):
                 j.cancel_btn.pack_forget()
             if not btn.winfo_ismapped():
                 btn.pack(pady=(0, 3))
+            if j.done and j.inv_btn is not None and not j.inv_btn.winfo_ismapped() \
+                    and j.out_path:
+                j.inv_btn.pack(pady=(0, 3))
         self.after(400, self._tick)
 
     def _poll_player(self):
@@ -15798,6 +16547,19 @@ class App(ctk.CTk):
                "original”: o Lipsync da HeyGen refaz a boca com o áudio novo. "
                "Esse passo gasta créditos do plano, e o custo aparece medido no "
                "saldo ao terminar.")
+
+        cartao("photo", "Inverter imagem: foto em negativo para a HeyGen",
+               "A HeyGen gera um vídeo melhor quando a foto vai em negativo, só "
+               "com os olhos e a boca em cores normais. São 3 passos: (1) na aba "
+               "Inverter, escolha a foto e clique em “Gerar imagem invertida” (ela "
+               "é salva ao lado da foto, com “_invertida” no nome); (2) “Usar no "
+               "HeyGen” leva a imagem para o Estúdio: gere o vídeo normalmente; "
+               "(3) quando ficar pronto, a Fila mostra o botão “Desinverter”, que "
+               "devolve as cores normais e salva um MP4 com “_final” no nome, na "
+               "mesma pasta, com o áudio original. A foto certa: rosto de frente, "
+               "dentes à mostra, olhos bem abertos, nítida. Os passos 1 e 3 rodam "
+               "neste computador e não gastam crédito; na primeira vez o app "
+               "instala o que precisa (1 a 3 minutos, com internet).")
 
         cartao("music", "Demucs: separar voz e fundo",
                "Entra um áudio ou vídeo mixado e saem dois arquivos: a voz "
@@ -17071,10 +17833,12 @@ class App(ctk.CTk):
                 if (info.get("fonte") != marca or info.get("lang") != lang
                         or bool(info.get("music")) != bool(music)):
                     continue
-            except FileNotFoundError:
-                # pasta de versão antiga: confere o que dá (música separada ou não)
-                if (d / "bg.wav").exists() != bool(music):
+                # análise feita antes da correção da transcrição (frases de
+                # minutos emendadas, menções do nome puladas): não reaproveita
+                if int(info.get("versao", 1)) != VSL_ANALISE_VERSAO:
                     continue
+            except FileNotFoundError:
+                continue                     # pasta de versão antiga: analisa de novo
             except Exception:
                 continue
             quando = time.strftime("%d/%m %H:%M", time.localtime(d.stat().st_mtime))
@@ -17365,7 +18129,8 @@ class App(ctk.CTk):
                     (self.vsl_work / "analise_app.json").write_text(json.dumps(
                         {"fonte": self._vsl_marca_fonte(self.vsl_src),
                          "lang": self.cfg["vsl_lang"],
-                         "music": bool(self.vsl_music.get())}), "utf-8")
+                         "music": bool(self.vsl_music.get()),
+                         "versao": VSL_ANALISE_VERSAO}), "utf-8")
                 except Exception:
                     pass
         else:
