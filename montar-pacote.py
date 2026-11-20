@@ -20,8 +20,9 @@ if not (APP / "app.py").exists():          # macOS
 if not (APP / "app.py").exists():
     sys.exit("Não achei o app instalado neste computador.")
 
-# a parte Local mais nova: a da pasta de skills, senão a que vem com o app
-SKILLS = [Path.home() / ".claude" / "skills" / "vsl-term-swap", APP / "vsl-term-swap"]
+# a parte Local: a que está na pasta do app instalado (desde a 6.9 é ela que o
+# app usa e é nela que entram as correções); só na falta, a da pasta de skills
+SKILLS = [APP / "vsl-term-swap", Path.home() / ".claude" / "skills" / "vsl-term-swap"]
 SKILL = next((d for d in SKILLS if (d / "scripts" / "vsl.py").exists()), None)
 
 REQUISITOS = """\
@@ -44,6 +45,10 @@ def copiar_arvore(origem: Path, destino: Path) -> int:
         pastas[:] = [p for p in pastas if p not in FORA]
         for a in arquivos:
             if a.endswith((".pyc", ".log")):
+                continue
+            # cópias de segurança dos scripts e o modelo de rosto do inversor
+            # (3,7 MB; o app baixa sozinho no primeiro uso) ficam de fora
+            if ".backup." in a or a.endswith((".task", ".baixando")):
                 continue
             src = Path(raiz) / a
             dst = destino / src.relative_to(origem)
