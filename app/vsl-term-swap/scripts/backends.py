@@ -29,7 +29,8 @@ IS_MAC_ARM = platform.system() == "Darwin" and platform.machine() == "arm64"
 # instala um 7.1 em <skill>/ffmpeg-win e aqui ele vence qualquer outro, tanto
 # para os subprocessos ffmpeg/ffprobe quanto para as DLLs que o torchcodec
 # carrega.
-_FF_PRIV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+_FF_PRIV = os.path.join(os.environ.get("VSL_SKILL_HOME")
+                        or os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "ffmpeg-win", "bin")
 if platform.system() == "Windows" and os.path.isdir(_FF_PRIV):
     os.environ["PATH"] = _FF_PRIV + os.pathsep + os.environ.get("PATH", "")
@@ -80,8 +81,14 @@ def transcribe(wav16, lang, out_prefix):
     # NVIDIA: faster-whisper na placa; AMD com ROCm: openai-whisper na placa;
     # sem GPU (ou falha nela): faster-whisper na CPU — ver asr_engine().
     m = whisper_model()
+    # condition_on_previous_text=False: cada janela de 30 s é transcrita sem
+    # herdar o texto da anterior. Com a herança ligada (padrão), um erro vira
+    # bola de neve em áudio com música: o transcritor repete a mesma frase,
+    # inventa palavra em outro alfabeto e emenda minutos num segmento só sem
+    # pontuação (visto numa VSL real: 6 min de fala em 3 segmentos).
     segs, _ = m.transcribe(wav16, language=lang, beam_size=5,
-                           vad_filter=False, word_timestamps=False)
+                           vad_filter=False, word_timestamps=False,
+                           condition_on_previous_text=False)
 
     def f2s(x):
         x = max(0.0, x); h = int(x//3600); mi = int(x % 3600//60); s = int(x % 60)

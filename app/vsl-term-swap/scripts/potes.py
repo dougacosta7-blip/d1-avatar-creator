@@ -15,7 +15,9 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-FFMPEG_DIR = HERE.parent / "ffmpeg-win" / "bin"
+# VSL_SKILL_HOME: o app roda estes scripts da pasta DELE; o FFmpeg privado
+# (e o ambiente Python) continuam na pasta da skill
+FFMPEG_DIR = Path(os.environ.get("VSL_SKILL_HOME") or HERE.parent) / "ffmpeg-win" / "bin"
 if FFMPEG_DIR.exists():
     os.environ["PATH"] = str(FFMPEG_DIR) + os.pathsep + os.environ.get("PATH", "")
 # sem janela de console e em prioridade abaixo do normal: várias leituras de
@@ -682,24 +684,46 @@ def compor_lettering(video, fps, f0, f1, broll, ss, W, H, texto, saida):
     return True
 
 
-def compor_placa(video, fps, f0, f1, caixa, W, H, contorno, saida):
-    """Clipe do trecho [f0, f1) com a legenda ANTIGA apagada letra por letra.
+def _apagar_letras(rec, contorno, tam):
+    """Apaga a legenda de um recorte RGB (no lugar): só os pixels das letras
+    (preenchimento + contorno + um pouco da sombra) são refeitos.
 
-    Antes a legenda antiga era coberta com um retângulo desfocado (ou com a
-    legenda nova simplesmente por cima): dava para ver a mancha. Aqui cada
-    quadro tem só os pixels das letras (preenchimento + contorno + sombra)
-    reconstruídos a partir da vizinhança — o fundo em volta fica intacto — e a
-    legenda nova entra por cima de um quadro limpo."""
+    A versão anterior alargava a máscara em ~27 px e reconstruía em resolução
+    cheia: as letras viravam uma mancha de listras do tamanho da linha inteira.
+    Aqui a folga é o contorno mais a sombra curta, o preenchimento é calculado
+    em meia resolução (sai liso, sem listra) e entra com a borda esfumada. A
+    legenda nova é escrita no mesmo lugar e cobre quase tudo o que foi refeito."""
     import cv2
+    mk = _so_letra(rec).astype(np.uint8) * 255
+    if not mk.any():
+        return False
+    k = int(contorno + max(3, tam // 14) + 1)
+    mk = cv2.dilate(mk, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
+    h, w = rec.shape[:2]
+    hw, hh = max(2, w // 2), max(2, h // 2)
+    peq = cv2.resize(np.ascontiguousarray(rec[:, :, ::-1]), (hw, hh), interpolation=cv2.INTER_AREA)
+    mpeq = (cv2.resize(mk, (hw, hh), interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8) * 255
+    cheio = cv2.inpaint(peq, mpeq, 4, cv2.INPAINT_TELEA)
+    cheio = cv2.resize(cheio, (w, h), interpolation=cv2.INTER_CUBIC)[:, :, ::-1]
+    alfa = cv2.GaussianBlur(mk, (0, 0), 2.0).astype(np.float32)[..., None] / 255.0
+    alfa = np.clip(alfa * 1.6, 0, 1)                     # miolo totalmente trocado, só a borda esfuma
+    rec[:] = (rec.astype(np.float32) * (1 - alfa) + cheio.astype(np.float32) * alfa + 0.5).astype(np.uint8)
+    return True
+
+
+def compor_placa(video, fps, f0, f1, caixa, W, H, contorno, saida, cor=None, tam=72):
+    """Clipe do trecho [f0, f1) com a legenda ANTIGA apagada.
+
+    cor=None: legenda solta sobre a imagem — as letras são apagadas uma a uma
+    (ver _apagar_letras) e o fundo em volta fica intacto.
+    cor=[r,g,b]: legenda dentro de uma caixa de cor chapada — o miolo da caixa
+    é repintado com a cor dela (não sobra marca nenhuma) e a caixa continua
+    sendo a do vídeo original."""
     x0, y0, x1, y1 = [int(v) for v in caixa]
     x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(W, x1), min(H, y1)
     if x1 - x0 < 8 or y1 - y0 < 8:
         return False
     nq = f1 - f0
-    # letra -> letra + contorno + sombra. Com folga curta (contorno + 6 px)
-    # sobrava o "fantasma" escuro do contorno e da sombra em vídeo de 1440 px.
-    k = int(max(8, contorno * 1.5 + 0.009 * H))
-    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
     Path(saida).parent.mkdir(parents=True, exist_ok=True)
     tmp = str(saida) + ".tmp.mp4"
     fps_f = "30000/1001" if abs(fps - 29.97) < 0.01 else f"{fps:g}"
@@ -709,11 +733,10 @@ def compor_placa(video, fps, f0, f1, caixa, W, H, contorno, saida):
         for o in _quadros_cheios(video, f0, nq, fps, W, H):
             q = o.copy()
             rec = q[y0:y1, x0:x1]
-            mk = _so_letra(rec).astype(np.uint8) * 255
-            if mk.any():
-                mk = cv2.dilate(mk, nucleo)
-                rec[:] = cv2.inpaint(np.ascontiguousarray(rec[:, :, ::-1]), mk, 6,
-                                     cv2.INPAINT_TELEA)[:, :, ::-1]
+            if cor is not None:
+                rec[:] = np.array(cor, np.uint8)
+                feitos += 1
+            elif _apagar_letras(rec, contorno, tam):
                 feitos += 1
             ult = q
             esc.stdin.write(q.tobytes())
@@ -820,6 +843,18 @@ def cmd_detectar(a):
     prog(0.02, f"modelo na {'placa de vídeo' if dino.dev == 'cuda' else 'CPU'}")
     prev = None; dif = []; frac = []; minis = []; notas = []; desv = []
     lote_img, lote_idx = [], []
+    # "retrato" compacto de cada quadro lido pelo modelo (grade 7x4 de
+    # descritores): é o que diz, no fim, se duas cenas são parecidas
+    gh_, gw_ = dh // 14, dw // 14
+    nh_, nw_ = (7, 4) if gh_ >= gw_ else (4, 7)
+    lin_ = np.array_split(np.arange(gh_), nh_); col_ = np.array_split(np.arange(gw_), nw_)
+    retratos = {}
+
+    def retrato(fp):
+        g = fp.reshape(gh_, gw_, -1)
+        c = np.stack([np.stack([g[r][:, c_].mean((0, 1)) for c_ in col_]) for r in lin_])
+        c /= np.linalg.norm(c, axis=-1, keepdims=True) + 1e-9
+        return c.astype(np.float16)
 
     def flush():
         if not lote_img:
@@ -830,6 +865,10 @@ def cmd_detectar(a):
                 sim = r @ fp.T                          # (n_ref, n_quadro)
                 s.append(float(np.mean(np.max(sim, axis=1))))
             notas.append((idx, max(s)))
+            try:
+                retratos[idx] = retrato(fp)
+            except Exception:
+                pass
         lote_img.clear(); lote_idx.clear()
 
     total = int(DUR * FPS)
@@ -947,6 +986,67 @@ def cmd_detectar(a):
             c = max(float(np.dot(x, y)) / x.size for x in sig[pa] for y in sig[pb])
             if c > 0.80:
                 pai[raiz(pb)] = raiz(pa)
+    # Cenas PARECIDAS (pedido do usuário): a mesma filmagem aparece várias
+    # vezes na VSL com outra legenda, com zoom, com um letreiro por cima ou
+    # num outro momento do clipe. Pela comparação de pixels acima cada uma
+    # virava um grupo — uma imagem e um vídeo novos para cenas que podiam usar
+    # o mesmo. Aqui as cenas marcadas são comparadas pelo que o modelo de
+    # imagem "vê" (sem a faixa da legenda): parecidas no conjunto E na posição
+    # das coisas no quadro entram no mesmo grupo. Limites medidos numa VSL
+    # real nas duas resoluções do modelo (placa de vídeo e CPU).
+    n_parecidas = 0
+    modo = getattr(a, "reuso", "parecida") or "parecida"
+    if modo != "nao" and retratos:
+        fino = dino.larg >= 250
+        if modo == "igual":                             # só a mesma filmagem, mesmo enquadramento
+            LIM_G, LIM_L = (0.955, 0.935) if fino else (0.94, 0.905)
+        else:
+            # (mais frouxo que isso juntava a cena do pote com a MESMA cena
+            # com o preço escrito por cima — e o preço sumia do vídeo)
+            LIM_G, LIM_L = (0.94, 0.86) if fino else (0.93, 0.82)
+        ks_ret = sorted(retratos)
+        manter = np.ones(nh_, bool)
+        manter[-(2 if nh_ >= 7 else 1):] = False        # faixa de baixo: é onde a legenda muda
+        desc = {}
+        for p in marc:
+            i0, i1 = int(p["t0"] * FPS), max(int(p["t0"] * FPS) + 1, int(p["t1"] * FPS))
+            dentro = [k for k in ks_ret if i0 <= k < i1]
+            meio = (i0 + i1) / 2
+            k = min(dentro or ks_ret, key=lambda q: abs(q - meio))
+            if not dentro and abs(k - meio) > FPS:      # cena curta sem quadro lido por perto
+                continue
+            c = retratos[k].astype(np.float32)[manter]
+            v = c.reshape(-1, c.shape[-1]).mean(0)
+            desc[p["id"]] = (c, v / (np.linalg.norm(v) + 1e-9))
+        ids = sorted(desc)
+        sim_g = {}
+        pares = []
+        for x in range(len(ids)):
+            for y in range(x + 1, len(ids)):
+                ca, va = desc[ids[x]]; cb, vb = desc[ids[y]]
+                g_ = float(va @ vb)
+                sim_g[(ids[x], ids[y])] = sim_g[(ids[y], ids[x])] = g_
+                if g_ >= LIM_G and float((ca * cb).sum(-1).mean()) >= LIM_L:
+                    pares.append((g_, ids[x], ids[y]))
+        # junta do par mais parecido para o menos; um grupo só cresce se TODAS
+        # as cenas dele são parecidas com a que entra (sem "A parece B, B
+        # parece C" virar um grupo com A e C diferentes)
+        membros = {}
+        for p in marc:
+            membros.setdefault(raiz(p["id"]), []).append(p["id"])
+        for g_, x, y in sorted(pares, reverse=True):
+            rx, ry = raiz(x), raiz(y)
+            if rx == ry:
+                continue
+            ok = all(sim_g.get((u, v), 1.0) >= LIM_G - 0.04
+                     for u in membros[rx] for v in membros[ry] if u in desc and v in desc)
+            if ok:
+                pai[ry] = rx
+                membros[rx] += membros.pop(ry)
+                n_parecidas += 1
+    if n_parecidas:
+        print(f"  {n_parecidas} cena(s) parecida(s) com outra: vão reaproveitar a mesma imagem e o "
+              "mesmo vídeo", flush=True)
     nomes = {}
     for p in planos:
         if p["id"] in pai:
@@ -964,7 +1064,8 @@ def cmd_detectar(a):
         run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", a.video, "-frames:v", "1",
              "-vf", "scale=216:-2", "-q:v", "4", str(proj / p["mini"])])
     P = {"video": a.video, "w": W, "h": H, "fps": info["fps"],
-         "dur": DUR, "limiar": round(lim, 4), "planos": planos}
+         "dur": DUR, "limiar": round(lim, 4), "planos": planos, "parecidas": n_parecidas,
+         "reuso": modo}
     save_json(proj / "planos.json", P)
     prog(0.97, "acertando os cortes no quadro")
     garantir_cortes_exatos(proj, P)
@@ -1217,46 +1318,78 @@ def _medida_linha(nome, tam):
     return int(ys.max() - ys.min() + 1) if len(ys) else tam
 
 
+def _fonte_que_cabe(texto, estilo, W):
+    """Linhas e fonte finais de uma legenda: as linhas vêm como na original;
+    só são repartidas se passarem da largura, e NUNCA passam de max_linhas
+    (a VSL que só tem legenda de 2 linhas não ganha legenda de 3: a fonte
+    diminui para caber). Devolve (linhas, fonte, tamanho)."""
+    from PIL import Image, ImageDraw
+    import legtexto
+    nome, tam = estilo["fonte"], int(estilo["tamanho"])
+    d0 = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    linhas = [l for l in (texto if isinstance(texto, list) else [texto]) if l and l.strip()]
+    maxw = float(estilo.get("largura_max") or W * 0.9)
+    cont = int(estilo.get("contorno", 0))
+    maxw = max(40.0, min(maxw, W - 2 * cont - 8))
+    max_l = int(estilo.get("max_linhas") or max(2, len(linhas)))
+    f = fonte(nome, tam)
+    ls, fator = legtexto.ajustar_linhas(linhas, max_l, maxw, lambda t: d0.textlength(t, font=f))
+    if fator < 0.999:
+        tam = max(10, int(tam * fator))
+        f = fonte(nome, tam)
+        while tam > 10 and max(d0.textlength(l, font=f) for l in ls) > maxw:
+            tam -= 1
+            f = fonte(nome, tam)
+    return ls, f, tam
+
+
 def render_legenda(texto, estilo, W, H, out):
     """PNG RGBA do tamanho do vídeo com a legenda no lugar e estilo dados."""
     from PIL import Image, ImageDraw, ImageFilter
-    nome, tam = estilo["fonte"], int(estilo["tamanho"])
-    f = fonte(nome, tam)
+    linhas, f, tam = _fonte_que_cabe(texto, estilo, W)
+    if not linhas:
+        Image.new("RGBA", (W, H), (0, 0, 0, 0)).save(out)
+        return []
     d0 = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    maxw = estilo["largura_max"]
-    linhas = []
-    # lista = quebra de linha da legenda original (só quebra de novo se não couber)
-    for parte in (texto if isinstance(texto, list) else [texto]):
-        cur = ""
-        for w in parte.split():
-            t = (cur + " " + w).strip()
-            if d0.textlength(t, font=f) <= maxw or not cur:
-                cur = t
-            else:
-                linhas.append(cur); cur = w
-        if cur:
-            linhas.append(cur)
-    passo = estilo["passo"]
+    passo = estilo["passo"] * tam / max(1, int(estilo["tamanho"]))
     cx, cy = estilo["cx"], estilo["cy"]
     top = cy - passo * len(linhas) / 2
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     cx_ = estilo.get("caixa")
-    if cx_:
-        larg = max(d0.textlength(l, font=f) for l in linhas)
-        px, py = estilo.get("pad_x", int(tam * 0.45)), estilo.get("pad_y", int(tam * 0.25))
+    if cx_ and not estilo.get("caixa_pronta"):
         a = int(255 * (cx_.get("alfa", 1.0) if cx_["tipo"] == "translucida" else 1.0))
         cx_d = ImageDraw.Draw(im)
-        cx_d.rounded_rectangle([cx - larg / 2 - px, top - py, cx + larg / 2 + px, top + passo * len(linhas) + py],
-                               radius=estilo.get("raio", int(tam * 0.3)), fill=tuple(cx_["cor"]) + (a,))
+        if cx_.get("ret"):                   # caixa medida na original: mesma posição e tamanho
+            x0, y0, x1, y1 = cx_["ret"]
+            larg = max(d0.textlength(l, font=f) for l in linhas)
+            folga = max(0, (x1 - x0) - larg) / 2
+            if folga < tam * 0.25:           # texto novo mais largo: a caixa cresce junto
+                x0, x1 = cx - larg / 2 - tam * 0.45, cx + larg / 2 + tam * 0.45
+            cx_d.rounded_rectangle([x0, y0, x1, y1], radius=int(cx_.get("raio", tam * 0.3)),
+                                   fill=tuple(cx_["cor"]) + (a,))
+        else:
+            larg = max(d0.textlength(l, font=f) for l in linhas)
+            px, py = estilo.get("pad_x", int(tam * 0.45)), estilo.get("pad_y", int(tam * 0.25))
+            cx_d.rounded_rectangle([cx - larg / 2 - px, top - py, cx + larg / 2 + px,
+                                    top + passo * len(linhas) + py],
+                                   radius=estilo.get("raio", int(tam * 0.3)), fill=tuple(cx_["cor"]) + (a,))
     txt = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(txt)
-    cont = int(estilo.get("contorno", 0))
+    cont = int(round(estilo.get("contorno", 0) * tam / max(1, int(estilo["tamanho"]))))
     for i, l in enumerate(linhas):
         d.text((cx, top + i * passo + passo / 2), l, font=f, fill=tuple(estilo.get("cor", [255, 255, 255])) + (255,),
                anchor="mm", stroke_width=cont, stroke_fill=(0, 0, 0, 255))
     if estilo.get("sombra"):
         sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sh.putalpha(txt.split()[3].filter(ImageFilter.GaussianBlur(max(2, tam // 12))).point(lambda v: int(v * 0.75)))
-        sh = sh.transform(sh.size, Image.AFFINE, (1, 0, -max(1, tam // 26), 0, 1, -max(1, tam // 18)))
+        if "sombra_raio" in estilo:          # sombra medida na legenda original
+            esc_ = tam / max(1, int(estilo["tamanho"]))
+            forca = float(estilo.get("sombra_forca", 0.8))
+            sh.putalpha(txt.split()[3].filter(ImageFilter.GaussianBlur(max(0.6, estilo["sombra_raio"] * esc_)))
+                        .point(lambda v: int(min(255, v * forca))))
+            sh = sh.transform(sh.size, Image.AFFINE, (1, 0, -estilo.get("sombra_dx", 0) * esc_,
+                                                      0, 1, -estilo.get("sombra_dy", 0) * esc_))
+        else:
+            sh.putalpha(txt.split()[3].filter(ImageFilter.GaussianBlur(max(2, tam // 12))).point(lambda v: int(v * 0.75)))
+            sh = sh.transform(sh.size, Image.AFFINE, (1, 0, -max(1, tam // 26), 0, 1, -max(1, tam // 18)))
         im = Image.alpha_composite(im, sh)
     im = Image.alpha_composite(im, txt)
     im.save(out)
@@ -1362,8 +1495,10 @@ def _so_letra(crop):
     return claro & perto
 
 
-def _recortes_dos_blocos(video, W, H, faixa, blocos, idxs):
-    """Uma passada no vídeo: recorte da faixa da legenda (resolução cheia) no meio de cada bloco pedido."""
+def _recortes_dos_blocos(video, W, H, faixa, blocos, idxs, origem=None, mx=24):
+    """Uma passada no vídeo: recorte da faixa da legenda (resolução cheia) no meio de cada bloco pedido.
+    origem (dict, opcional) recebe {bloco: (x, y)} — o canto do recorte no vídeo.
+    mx = folga para os lados (a caixa de fundo da legenda é mais larga que o texto)."""
     y0, y1 = max(0, faixa[0] - 20), min(H, faixa[1] + 20)
     y1 -= (y1 - y0) % 2
     alvo = {}
@@ -1389,8 +1524,10 @@ def _recortes_dos_blocos(video, W, H, faixa, blocos, idxs):
                 for i in alvo[k]:
                     bx0, by0, bx1, by1 = blocos[i]["box"]
                     m = 24
-                    out[i] = fr[max(0, by0 - y0 - m):max(0, by1 - y0 + m),
-                                max(0, bx0 - m):min(W, bx1 + m)].copy()
+                    cy0, cx0 = max(0, by0 - y0 - m), max(0, bx0 - mx)
+                    out[i] = fr[cy0:max(0, by1 - y0 + m), cx0:min(W, bx1 + mx)].copy()
+                    if origem is not None:
+                        origem[i] = (cx0, y0 + cy0)
             k += 1
     finally:
         p.stdout.close(); p.kill(); p.wait()
@@ -1545,44 +1682,246 @@ def _contorno_px(crop, letra):
     return len(fr)
 
 
-def _escolher_fonte(amostras):
-    """amostras = [(texto de 1 linha, máscara da letra)]. Para cada fonte, o tamanho
-    sai da largura medida; a nota compara altura prevista e forma (IoU)."""
+def _nota_fonte(nome, texto, m):
+    """Compara UMA linha da legenda original (máscara das letras) com o mesmo
+    texto escrito na fonte: (semelhança da forma 0..1, altura prevista/real,
+    tamanho da fonte). A escala é uma só para largura e altura — esticar o
+    desenho para caber (como era antes) fazia qualquer fonte "caber" e a
+    escolhida saía errada (Open Sans numa legenda em Arial)."""
     from PIL import Image, ImageDraw
+    REF = 120
+    f = fonte(nome, REF)
+    d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
+    bb = d0.textbbox((0, 0), texto, font=f)
+    im = Image.new("L", (bb[2] - bb[0] + 8, bb[3] - bb[1] + 8))
+    ImageDraw.Draw(im).text((4 - bb[0], 4 - bb[1]), texto, font=f, fill=255)
+    r = np.asarray(im)
+    ry, rx = np.where(r > 127)
+    ys, xs = np.where(m)
+    if not len(ry) or not len(ys):
+        return None
+    r = r[ry.min():ry.max() + 1, rx.min():rx.max() + 1]
+    mm = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = mm.shape
+    if w < 20 or h < 8:
+        return None
+    k = w / r.shape[1]
+    rh = max(1, int(round(r.shape[0] * k)))
+    rr = np.asarray(Image.fromarray(r).resize((w, rh), Image.BICUBIC)) > 127
+    folga = 12
+    base_ = np.zeros((h + 2 * folga + max(0, rh - h), w), bool)
+    base_[folga:folga + h] = mm
+    melhor = 0.0
+    for dy in range(-8, 9):
+        y0 = folga + dy
+        if y0 < 0 or y0 + rh > base_.shape[0]:
+            continue
+        b = np.zeros_like(base_)
+        b[y0:y0 + rh] = rr
+        melhor = max(melhor, float((base_ & b).sum()) / max(1, int((base_ | b).sum())))
+    return melhor, rh / h, REF * k
+
+
+def _escolher_fonte(amostras):
+    """amostras = [(texto de 1 linha, máscara da letra)]. Devolve (fonte,
+    {fonte: nota}, tamanho). A nota é a semelhança da forma das letras, com
+    desconto quando a altura não bate; o tamanho sai da largura medida."""
     disp = fontes_disponiveis()
+    padrao = next((n for n in ("Arial Bold", "Montserrat ExtraBold") if n in disp), next(iter(disp)))
     if not amostras:
-        n = "Montserrat ExtraBold" if "Montserrat ExtraBold" in disp else next(iter(disp))
-        return n, {}, 60
-    notas, tams = {}, {}
+        return padrao, {}, 60
+    por_fonte = {}
     for nome in disp:
-        f = fonte(nome, 100)
-        res, ts = [], []
-        for texto, m in amostras:
-            ys, xs = np.where(m)
-            mm = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-            h, w = mm.shape
-            d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
-            bb = d0.textbbox((0, 0), texto, font=f)
-            im = Image.new("L", (bb[2] - bb[0] + 8, bb[3] - bb[1] + 8))
-            ImageDraw.Draw(im).text((4 - bb[0], 4 - bb[1]), texto, font=f, fill=255)
-            r = np.asarray(im)
-            ry, rx = np.where(r > 127)
-            if not len(ry):
-                continue
-            r = r[ry.min():ry.max() + 1, rx.min():rx.max() + 1]
-            ts.append(100 * w / r.shape[1])
-            alt_prev = r.shape[0] * w / r.shape[1]
-            rr = np.asarray(Image.fromarray(r).resize((w, h))) > 127
-            iou = (rr & mm).sum() / max(1, (rr | mm).sum())
-            res.append(iou - 1.5 * abs(np.log(alt_prev / h)))
-        if res:
-            notas[nome] = round(float(np.mean(res)), 4)
-            tams[nome] = float(np.median(ts))
+        for k, (texto, m) in enumerate(amostras):
+            try:
+                r = _nota_fonte(nome, texto, m)
+            except Exception:
+                r = None
+            if r:
+                por_fonte.setdefault(nome, {})[k] = r
+    if not por_fonte:
+        return padrao, {}, 60
+    # amostra em que NENHUMA fonte chega perto está suja (pegou o rótulo junto): fora
+    boas = [k for k in range(len(amostras))
+            if max((v[k][0] for v in por_fonte.values() if k in v), default=0) >= 0.55]
+    if not boas:
+        boas = list(range(len(amostras)))
+    notas, tams = {}, {}
+    for nome, v in por_fonte.items():
+        rs = [v[k] for k in boas if k in v]
+        if not rs:
+            continue
+        iou = float(np.median([x[0] for x in rs]))
+        alt = float(np.median([abs(np.log(x[1])) for x in rs]))
+        notas[nome] = round(iou - 0.5 * alt, 4)
+        tams[nome] = float(np.median([x[2] for x in rs]))
+    if not notas:
+        return padrao, {}, 60
     melhor = max(notas, key=notas.get)
     return melhor, notas, int(round(tams[melhor]))
 
 
+def _medir_contorno_sombra(crop, letra):
+    """Contorno e sombra da legenda original, medidos nos pixels em volta das
+    letras: para cima e para a esquerda só existe o contorno; para baixo e
+    para a direita, contorno + sombra projetada.
+    Devolve {"contorno", "dx", "dy", "raio", "forca"} ou None."""
+    import cv2
+    lt = letra.astype(np.uint8)
+    if lt.sum() < 200:
+        return None
+    lum = crop.astype(np.float32).mean(2)
+    dist = cv2.distanceTransform(1 - lt, cv2.DIST_L2, 5)
+    longe = (dist > 24) & (dist < 40)
+    if longe.sum() < 200:
+        return None
+    ref = float(np.median(lum[longe]))
+    if ref < 70:                             # fundo escuro: não dá para ver contorno nem sombra
+        return None
+    perfis = {}
+    for nome, (dy, dx) in (("cima", (-1, 0)), ("baixo", (1, 0)), ("esq", (0, -1)), ("dir", (0, 1))):
+        v = []
+        for d in range(1, 21):
+            sel = (np.roll(lt, (dy * d, dx * d), (0, 1)) > 0) & (dist > d - 1.2) & (dist < d + 0.4)
+            v.append(1 - float(np.median(lum[sel])) / ref if sel.sum() > 30 else None)
+        perfis[nome] = v
+
+    def borda(v, nivel):
+        """Distância em que o escurecimento cai abaixo de `nivel` (interpolada)."""
+        ant = None
+        for d, x in enumerate(v, 1):
+            if x is None:
+                continue
+            if d >= 2 and x < nivel:
+                if ant is not None and ant[1] > x:
+                    return ant[0] + (ant[1] - nivel) / (ant[1] - x) * (d - ant[0])
+                return float(d)
+            ant = (d, x)
+        return None
+    c1, c2 = borda(perfis["cima"], 0.5), borda(perfis["esq"], 0.5)
+    b1, b2 = borda(perfis["baixo"], 0.5), borda(perfis["dir"], 0.5)
+    if c1 is None or c2 is None:
+        return None
+    cont = (c1 + c2) / 2 - 0.5
+    out = {"contorno": max(0.0, cont), "dx": 0.0, "dy": 0.0, "raio": 0.0, "forca": 0.0}
+    if b1 is not None and b2 is not None:
+        dy, dx = b1 - c1, b2 - c2
+        if dx > 1.0 or dy > 1.0:
+            q1, q2 = borda(perfis["dir"], 0.75), borda(perfis["dir"], 0.25)
+            raio = max(1.0, (q2 - q1) / 1.35) if q1 is not None and q2 is not None and q2 > q1 else 2.0
+            forte = [x for x in perfis["dir"][int(c2 + 1):int(c2 + 3)] if x is not None]
+            out.update(dx=max(0.0, dx), dy=max(0.0, dy), raio=raio,
+                       forca=float(min(1.0, max(forte))) if forte else 0.8)
+    return out
+
+
+def _ocr_linhas_caixas(res):
+    """Leitura da imagem em linhas, com a caixa de cada uma:
+    [{"y0","y1","x0","x1","toks":[...]}] de cima para baixo (pixels do recorte)."""
+    its = []
+    for q in (res or []):
+        xs = [pt[0] for pt in q[0]]; ys = [pt[1] for pt in q[0]]
+        t = str(q[1]).strip()
+        if t:
+            its.append([min(ys), max(ys), min(xs), max(xs), t])
+    its.sort(key=lambda v: ((v[0] + v[1]) / 2, v[2]))
+    out = []
+    for y0, y1, x0, x1, t in its:
+        cy = (y0 + y1) / 2
+        if out and out[-1]["y0"] + 0.25 * (out[-1]["y1"] - out[-1]["y0"]) < cy < out[-1]["y1"] - 0.25 * (
+                out[-1]["y1"] - out[-1]["y0"]):
+            l = out[-1]
+            l["segs"].append((x0, t)); l["x0"] = min(l["x0"], x0); l["x1"] = max(l["x1"], x1)
+            l["y0"] = min(l["y0"], y0); l["y1"] = max(l["y1"], y1)
+        else:
+            out.append({"y0": y0, "y1": y1, "x0": x0, "x1": x1, "segs": [(x0, t)]})
+    for l in out:
+        l["toks"] = " ".join(t for _, t in sorted(l["segs"])).split()
+        del l["segs"]
+    return [l for l in out if l["toks"]]
+
+
+def _caixa_de_fundo(crop, letra, ret, cont):
+    """A legenda tem uma caixa de cor chapada atrás do texto? Olha o recorte em
+    resolução cheia: o fundo em volta das letras tem de ser uma cor só E acabar
+    numa borda (em cima e embaixo) onde a imagem muda. Fundo escuro de uma cena
+    escura, ou o rótulo do pote atrás do texto, NÃO é caixa — desenhar uma ali
+    deixava uma tarja que a legenda original não tem.
+    ret = (x0, y0, x1, y1) do texto no recorte. Devolve None ou
+    {"tipo": "solida", "cor": [r,g,b], "ret": [x0,y0,x1,y1] no recorte, "raio": px}."""
+    from PIL import Image, ImageFilter
+    h, w = crop.shape[:2]
+    x0, y0, x1, y1 = [int(v) for v in ret]
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    if x1 - x0 < 20 or y1 - y0 < 10:
+        return None
+    k = int(cont) + 4
+    gorda = np.array(Image.fromarray((letra * 255).astype(np.uint8)).filter(
+        ImageFilter.MaxFilter(2 * k + 1))) > 0
+    a = crop.astype(np.int16)
+    dentro = a[y0:y1, x0:x1][~gorda[y0:y1, x0:x1]]
+    if len(dentro) < 200:
+        return None
+    cor = np.median(dentro, 0)
+    igual = np.abs(a - cor).max(2) < 22                 # pixels na cor do fundo
+    if (igual[y0:y1, x0:x1] | gorda[y0:y1, x0:x1]).mean() < 0.97:
+        return None                                      # fundo não é uma cor só
+    livre = igual | gorda
+
+    def cheia(fatia):
+        return fatia.size > 0 and fatia.mean() >= 0.94
+    limite = int(1.6 * max(20, (y1 - y0) / max(1, round((y1 - y0) / 80.0))))
+    t, b_, l, r = y0, y1, x0, x1
+    while t > 0 and y0 - t < limite and cheia(livre[t - 1, x0:x1]):
+        t -= 1
+    while b_ < h and b_ - y1 < limite and cheia(livre[b_, x0:x1]):
+        b_ += 1
+    while l > 0 and x0 - l < limite and cheia(livre[t:b_, l - 1]):
+        l -= 1
+    while r < w and r - x1 < limite and cheia(livre[t:b_, r]):
+        r += 1
+    # borda de verdade: logo depois da caixa a imagem é outra (nos dois lados de cima/baixo)
+    def muda(fatia):
+        return fatia.size > 0 and fatia.mean() < 0.45
+    em_cima = t > 0 and y0 - t < limite and muda(igual[max(0, t - 4):t, x0:x1])
+    embaixo = b_ < h and b_ - y1 < limite and muda(igual[b_:min(h, b_ + 4), x0:x1])
+    if not (em_cima and embaixo):
+        return None
+    if (t == 0 or b_ == h) or min(y0 - t, b_ - y1) < 3:
+        return None
+    # canto arredondado: quantos pixels da primeira linha da caixa não são dela
+    lin = igual[t + 1, l:r]
+    raio = 0
+    while raio < len(lin) // 3 and not lin[raio]:
+        raio += 1
+    return {"tipo": "solida", "cor": [int(v) for v in cor], "ret": [int(l), int(t), int(r), int(b_)],
+            "raio": int(raio if raio >= 3 else max(4, 0.12 * (b_ - t)))}
+
+
+def _cor_da_letra(crop, letra):
+    px = crop[letra]
+    if len(px) < 50:
+        return [255, 255, 255]
+    c = np.median(px, 0)
+    if c.min() > 215:
+        return [255, 255, 255]
+    return [int(v) for v in c]
+
+
+def _max_linhas(contagens):
+    """Maior número de linhas que a VSL usa DE VERDADE: o que aparece em pelo
+    menos 3% das legendas (uma leitura errada com 3 linhas não vira regra)."""
+    tot = sum(contagens.values())
+    m = 1
+    for n_, q in contagens.items():
+        if n_ >= 1 and q >= max(3, 0.03 * tot):
+            m = max(m, n_)
+    return m
+
+
 def cmd_legendas(a):
+    import re, difflib
+    import legtexto
     proj = Path(a.proj)
     P = load_json(proj / "planos.json")
     video, W, H, dur = P["video"], P["w"], P["h"], P["dur"]
@@ -1606,7 +1945,31 @@ def cmd_legendas(a):
             jan[-1][1] = max(jan[-1][1], p["t1"])
         else:
             jan.append([p["t0"], p["t1"]])
-    occ = _ocorrencias_antigas(a.work)
+    sw = load_json(Path(a.work) / "swaps.json", {}) or {}
+    termos = sw.get("terms", [])
+    # O QUE FOI FALADO manda no texto da legenda (pedido do usuário: áudio e
+    # transcrição acima de tudo). A leitura da imagem só diz quais palavras
+    # cada legenda mostra e onde ela quebra a linha.
+    words = legtexto.juntar_tokens(load_json(Path(a.work) / "words_all.json", []))
+    if not words:
+        raise SystemExit("não achei a transcrição palavra por palavra (words_all.json): "
+                         "prepare o áudio na aba VSL antes de analisar as legendas")
+    vocab = {legtexto.norm(w[0]).strip("'") for w in words}
+    try:
+        vocab |= {legtexto.norm(x).strip("'") for x in
+                  (Path(a.work) / "transcript.txt").read_text("utf-8").split()}
+    except OSError:
+        pass
+    # onde o nome antigo é FALADO (pela transcrição palavra por palavra, tolerando grafia)
+    toks_fala = [w[0] for w in words]
+    occ = []
+    _n, _tinha = legtexto.trocar_nomes(toks_fala, termos)
+    for j, tem in enumerate(_tinha):
+        if tem:
+            if occ and words[j][1] - occ[-1][1] < 0.6:
+                occ[-1][1] = words[j][2]
+            else:
+                occ.append([words[j][1], words[j][2]])
 
     def toca(b):
         return [j for j in jan if b["t1"] > j[0] + 0.05 and b["t0"] < j[1] - 0.05]
@@ -1617,83 +1980,237 @@ def cmd_legendas(a):
     quero |= {i + d for i in list(quero) for d in (-1, 1) if 0 <= i + d < len(blocos)}
     um = [i for i, b in enumerate(blocos) if len(b["linhas"]) == 1 and not b["estilo"]["caixa"]
           and b["t1"] - b["t0"] > 0.6]
-    amostra_ids = set(um[:: max(1, len(um) // 12)][:12])
+    amostra_ids = set(um[:: max(1, len(um) // 16)][:16])
     prog(0.55, f"lendo {len(quero | amostra_ids)} legendas")
-    crops = _recortes_dos_blocos(video, W, H, faixa, blocos, sorted(quero | amostra_ids))
+    origem = {}
+    crops = _recortes_dos_blocos(video, W, H, faixa, blocos, sorted(quero | amostra_ids),
+                                 origem=origem, mx=int(W * 0.09))
     from rapidocr_onnxruntime import RapidOCR
     ocr = RapidOCR()
-    words = load_json(Path(a.work) / "words_all.json", [])
     lidos = {}
     for n_, i in enumerate(sorted(crops)):
         letra = _so_letra(crops[i])
         img = np.where(letra, 0, 255).astype(np.uint8)
-        res, _ = ocr(np.stack([img] * 3, -1))
-        linhas = [l.split() for l in _ocr_linhas(res) if l.split()]
-        b = blocos[i]
-        asr = [w for w in words if w[2] > b["t0"] - 0.8 and w[1] < b["t1"] + 0.8]
-        lidos[i] = (_corrigir_ocr(linhas, asr), letra, crops[i])
+        try:
+            res, _ = ocr(np.stack([img] * 3, -1))
+        except Exception:
+            res = None
+        lidos[i] = (_ocr_linhas_caixas(res), letra, crops[i])
         if n_ % 10 == 0:
-            prog(0.55 + 0.35 * n_ / max(1, len(crops)), f"lendo legendas {n_}/{len(crops)}")
-    for i, (ls, _, _) in lidos.items():
-        blocos[i]["linhas_txt"] = [" ".join(l) for l in ls]
-        blocos[i]["texto"] = " ".join(blocos[i]["linhas_txt"])
-    ordem = sorted(i for i in lidos if i in quero)
+            prog(0.55 + 0.30 * n_ / max(1, len(crops)), f"lendo legendas {n_}/{len(crops)}")
+    prog(0.86, "casando as legendas com o que foi falado")
+    entrada = [{"t0": b["t0"], "t1": b["t1"], "npix": len(b["linhas"]),
+                "linhas": [l["toks"] for l in lidos[i][0]] if i in lidos else []}
+               for i, b in enumerate(blocos)]
+    al = legtexto.alinhar_blocos(entrada, words, vocab=vocab)
+    pont = legtexto.estilo_do_texto(entrada)["pontuacao"]
+    # texto original (falado) e novo (com o nome trocado), na ordem do vídeo
+    ordem = sorted((i for i in lidos if i in quero), key=lambda i: blocos[i]["t0"])
     seq, dono = [], []
     for i in ordem:
-        for l in blocos[i]["linhas_txt"]:
+        orig = legtexto.texto_das_linhas(al[i]["linhas"], pont)
+        blocos[i]["linhas_txt"] = orig
+        blocos[i]["texto"] = " ".join(orig)
+        blocos[i]["lido"] = [" ".join(l["toks"]) for l in lidos[i][0]]
+        for l in orig:
             seq.append(l); dono.append(i)
-    novas = _trocar_nomes(seq, a.work)
+    novas, tinha = legtexto.trocar_nomes(seq, termos)
     for i in ordem:
         blocos[i]["linhas_novas"] = [t for t, d in zip(novas, dono) if d == i and t]
         blocos[i]["texto_novo"] = " ".join(blocos[i]["linhas_novas"])
+        blocos[i]["mudou"] = any(m for m, d in zip(tinha, dono) if d == i)
+    # geometria de cada legenda: as linhas que a leitura achou E que casam com a fala
+    # (o rótulo do pote lido como "legenda" não entra na caixa nem no estilo)
+    amostras, conts, cores, medidas = [], [], [], []
+    alt_lin, passos, largs = [], [], []
+    centros = {}                             # n de linhas -> [cy]
+    for i in sorted(lidos):
+        linhas_ocr, letra, crop = lidos[i]
+        ox, oy = origem.get(i, (0, 0))
+        # linha "boa" = a maior parte das letras lidas está no que foi falado
+        # naquela legenda ("Sentinel'Honey F Peak" é legenda; "Vletary Suppemcnt"
+        # é o rótulo do pote lido junto)
+        fala = "".join(legtexto.letras(words[it["j"]][0]) for l in al[i]["linhas"] for it in l
+                       if it.get("j") is not None)
+        boas = []
+        for l in linhas_ocr:
+            lt_ = "".join(legtexto.letras(t) for t in l["toks"])
+            if len(lt_) < 2 or not fala:
+                continue
+            sm_ = difflib.SequenceMatcher(None, lt_, fala, autojunk=False)
+            casam = sum(n3 for _a, _b, n3 in sm_.get_matching_blocks() if n3 >= 3)
+            if casam >= 0.6 * len(lt_):
+                boas.append(l)
+        if not boas:
+            continue
+        b = blocos[i]
+        rx0, ry0 = min(l["x0"] for l in boas), min(l["y0"] for l in boas)
+        rx1, ry1 = max(l["x1"] for l in boas), max(l["y1"] for l in boas)
+        # caixa do texto pelas LETRAS dentro das linhas boas (a caixa do leitor tem folga)
+        sub = letra[int(max(0, ry0)):int(ry1) + 1, int(max(0, rx0)):int(rx1) + 1]
+        ys, xs = np.where(sub)
+        if len(xs) < 40:
+            continue
+        tx0, ty0 = int(max(0, rx0)) + int(xs.min()), int(max(0, ry0)) + int(ys.min())
+        tx1, ty1 = int(max(0, rx0)) + int(xs.max()) + 1, int(max(0, ry0)) + int(ys.max()) + 1
+        b["cap_box"] = [ox + tx0, oy + ty0, ox + tx1, oy + ty1]
+        b["cap_linhas"] = len(boas)
+        largs.append(tx1 - tx0)
+        centros.setdefault(len(boas), []).append((oy + ty0 + oy + ty1) / 2)
+        if len(boas) >= 2:
+            cs = [(l["y0"] + l["y1"]) / 2 for l in boas]
+            passos += [cs[k + 1] - cs[k] for k in range(len(cs) - 1)]
+        cont_i = _contorno_px(crop, letra)
+        try:
+            ms = _medir_contorno_sombra(crop, letra)
+        except Exception:
+            ms = None
+        if ms:
+            medidas.append(ms)
+        cx_ = None
+        try:
+            cx_ = _caixa_de_fundo(crop, letra, (tx0, ty0, tx1, ty1), cont_i or 4)
+        except Exception:
+            cx_ = None
+        if cx_:
+            r0 = cx_["ret"]
+            cx_["ret"] = [ox + r0[0], oy + r0[1], ox + r0[2], oy + r0[3]]
+        b["estilo"] = {"caixa": cx_}
+        # amostra de fonte: linha lida igual à fala, sem caixa de fundo
+        if cx_ is None and letra.sum() > 80:
+            conts.append(cont_i); cores.append(_cor_da_letra(crop, letra))
+            for l, tl in zip(boas, al[i]["linhas"] if len(boas) == len(al[i]["linhas"]) else []):
+                lido_txt = " ".join(l["toks"])
+                falado = " ".join(words[it["j"]][0] for it in tl if it.get("j") is not None)
+                if legtexto.letras(lido_txt) != legtexto.letras(falado) or len(legtexto.letras(lido_txt)) < 6:
+                    continue
+                m = np.zeros_like(letra)
+                ya, yb = int(max(0, l["y0"] - 2)), int(l["y1"] + 3)
+                xa, xb = int(max(0, l["x0"] - 2)), int(l["x1"] + 3)
+                m[ya:yb, xa:xb] = letra[ya:yb, xa:xb]
+                if m.sum() > 80:
+                    ys2 = np.where(m.any(1))[0]
+                    alt_lin.append(int(ys2.max() - ys2.min() + 1))
+                    amostras.append((legtexto.texto_das_linhas([tl], pont)[0], m))
     prog(0.92, "comparando fontes com a legenda original")
-    amostras = [(" ".join(lidos[i][0][0]), lidos[i][1]) for i in amostra_ids
-                if i in lidos and len(lidos[i][0]) == 1 and lidos[i][1].sum() > 80]
+    amostras = amostras[:: max(1, len(amostras) // 14)][:14]
     nome_fonte, notas, tam = _escolher_fonte(amostras)
-    conts = [_contorno_px(lidos[i][2], lidos[i][1]) for i in amostra_ids if i in lidos and lidos[i][1].sum() > 80]
     cont = int(np.median(conts)) if conts else max(2, round(tam * 0.06))
-    passos = [b["linhas"][1][0] - b["linhas"][0][0] for b in blocos if len(b["linhas"]) >= 2]
-    alt = [l[1] - l[0] for b in blocos for l in b["linhas"]]
-    larg = [b["box"][2] - b["box"][0] for b in blocos]
-    base = {"fonte": nome_fonte, "tamanho": tam,
-            "passo": float(np.median(passos)) if passos else round(float(np.median(alt)) * 1.15) if alt else tam,
-            "largura_max": float(np.percentile(larg, 90)) if larg else W * 0.8,
-            "cor": [255, 255, 255], "contorno": cont, "sombra": True}
+    cor = [int(v) for v in np.median(np.array(cores), 0)] if cores else [255, 255, 255]
+    if min(cor) > 215:
+        cor = [255, 255, 255]
+    contagens = {}
+    for i in ordem:
+        nl = blocos[i].get("cap_linhas")
+        if nl:
+            contagens[nl] = contagens.get(nl, 0) + 1
+    if not contagens:
+        for b in blocos:
+            contagens[len(b["linhas"])] = contagens.get(len(b["linhas"]), 0) + 1
+    max_l = _max_linhas(contagens)
+    if not passos:
+        passos = [b["linhas"][1][0] - b["linhas"][0][0] for b in blocos if len(b["linhas"]) >= 2]
+    sombra = {}
+    if len(medidas) >= 3:
+        md = lambda k: float(np.median([m[k] for m in medidas]))
+        cont = int(round(md("contorno")))
+        tem = [m for m in medidas if m["forca"] > 0.25]
+        if len(tem) * 2 >= len(medidas):
+            ms_ = lambda k: float(np.median([m[k] for m in tem]))
+            sombra = {"sombra_dx": round(ms_("dx"), 1), "sombra_dy": round(ms_("dy"), 1),
+                      "sombra_raio": round(ms_("raio"), 1), "sombra_forca": round(ms_("forca"), 2)}
+        else:
+            sombra = {"sombra_forca": 0.0}
+    base = {"fonte": nome_fonte, "tamanho": tam, **sombra,
+            "passo": float(np.median(passos)) if passos else round(tam * 1.15),
+            "largura_max": float(max(np.percentile(largs, 97), W * 0.5)) if largs else W * 0.86,
+            "cor": cor, "contorno": cont, "sombra": sombra.get("sombra_forca", 1) > 0,
+            "max_linhas": int(max_l),
+            "centros": {str(k): float(np.median(v)) for k, v in centros.items()}}
+    # Onde apagar a legenda antiga: a faixa em que as legendas desta VSL ficam
+    # (centro e altura medidos), não só as linhas que a leitura achou — uma
+    # linha que a leitura perdeu ficava inteira na tela, por baixo da nova.
+    cy_g = base["centros"].get(str(max_l)) or (base["centros"].get("1") if base["centros"] else None)
+    if cy_g is not None:
+        meia = base["passo"] * max_l / 2 + 0.15 * base["passo"]
+        for i in ordem:
+            b = blocos[i]
+            if (b.get("estilo") or {}).get("caixa"):
+                continue
+            x0, y0, x1, y1 = b.get("cap_box") or b["box"]
+            dx0, dx1 = b["box"][0], b["box"][2]
+            b["apagar_box"] = [int(max(W * 0.02, min(x0, dx0))), int(min(y0, cy_g - meia)),
+                               int(min(W * 0.98, max(x1, dx1))), int(max(y1, cy_g + meia))]
     render = []
     for i in ordem:
         b = blocos[i]
         tx, novo = b.get("texto", ""), b.get("texto_novo", "")
-        mudou = novo != tx
-        js = toca(b)
-        dentro = any(b["t0"] >= j[0] - 0.05 and b["t1"] <= j[1] + 0.05 for j in js)
-        item = {"texto": novo, "linhas": b.get("linhas_novas") or [novo], "original": tx, "bloco": i}
-        if js and not (mudou and not dentro):
-            for j0, j1 in js:
-                t0, t1 = max(b["t0"], j0), min(b["t1"], j1)
-                if t1 - t0 > 0.1 and novo:
-                    render.append(dict(item, t0=round(t0, 3), t1=round(t1, 3), cobrir=False, motivo="cena de pote"))
-        elif mudou:
-            render.append(dict(item, t0=b["t0"], t1=b["t1"], cobrir=True, motivo="nome antigo na legenda"))
+        if not novo:
+            continue
+        mudou = bool(b.get("mudou"))
+        item = {"texto": novo, "linhas": b.get("linhas_novas") or [novo], "original": tx, "bloco": i,
+                "mudou": mudou}
+        # dentro da cena de pote o quadro é o vídeo novo (sem legenda): desenha a
+        # legenda. Fora dela a legenda original continua na imagem: só mexe
+        # quando o nome antigo está escrito — aí apaga a antiga e escreve a nova.
+        # Os dois pedaços NUNCA se sobrepõem (a placa que apaga a legenda é feita
+        # do vídeo original; por cima de uma cena de pote ela trazia o pote antigo).
+        dentro = []
+        for j0, j1 in toca(b):
+            t0, t1 = max(b["t0"], j0), min(b["t1"], j1)
+            if t1 - t0 > 0.1:
+                dentro.append([t0, t1])
+                render.append(dict(item, t0=round(t0, 5), t1=round(t1, 5), cobrir=False,
+                                   motivo="cena de pote"))
+        if mudou:
+            t = b["t0"]
+            for t0, t1 in sorted(dentro) + [[b["t1"], b["t1"]]]:
+                if t0 - t > 0.1:
+                    render.append(dict(item, t0=round(t, 5), t1=round(t0, 5), cobrir=True,
+                                       motivo="nome antigo na legenda"))
+                t = max(t, t1)
     render.sort(key=lambda r: r["t0"])
+    # nenhuma legenda refeita pode continuar com o nome antigo
+    sobras = legtexto.sobras_do_nome(" ".join(r["texto"] for r in render), termos)
     save_json(proj / "legendas.json", {"faixa": faixa, "blocos": blocos, "estilo": base,
                                        "notas_fontes": notas, "fontes": list(fontes_disponiveis()),
-                                       "janelas": jan, "ocorrencias": occ, "render": render})
+                                       "janelas": jan, "ocorrencias": occ, "render": render,
+                                       "sobras_nome": sobras, "texto_do_audio": True})
+    for sb in sobras[:10]:
+        print(f"  ATENÇÃO: o nome antigo continua numa legenda: “{sb}”", flush=True)
     cob = sum(r["cobrir"] for r in render)
     print(f"OK blocos={len(blocos)} lidos={len(lidos)} desenhar={len(render)} cobrir={cob} "
-          f"fonte={nome_fonte} tam={tam} contorno={cont}", flush=True)
+          f"fonte={nome_fonte} tam={tam} contorno={cont} linhas_max={max_l} sobras={len(sobras)}", flush=True)
 
 
 def estilo_do_bloco(L, r):
-    """Estilo final de um trecho: o geral (ajustável no app) + posição e caixa do bloco original."""
+    """Estilo final de um trecho: o da legenda ORIGINAL (fonte, tamanho,
+    contorno, cor, número de linhas) na posição em que ela estava."""
     e = dict(L["estilo"])
     b = L["blocos"][r["bloco"]]
-    x0, y0, x1, y1 = b["box"]
+    x0, y0, x1, y1 = b.get("cap_box") or b["box"]
     e["cx"] = (x0 + x1) / 2
-    e["cy"] = (y0 + y1) / 2 + float(e.get("cy_ajuste", 0))
-    if b["estilo"]["caixa"] and not e.get("sem_caixa"):
-        e["caixa"] = b["estilo"]["caixa"]
-        e["contorno"] = 0 if b["estilo"]["caixa"]["tipo"] == "solida" else e.get("contorno", 0)
+    e["cy"] = (y0 + y1) / 2
+    # a leitura perdeu uma linha da legenda original: o centro medido está
+    # torto. Vale o centro que as legendas com esse número de linhas usam.
+    nl = len([l for l in (r.get("linhas") or []) if l])
+    if b.get("cap_linhas") and nl and nl != b["cap_linhas"]:
+        c = (e.get("centros") or {}).get(str(nl))
+        if c is not None:
+            e["cy"] = float(c)
+    if not b.get("cap_box"):                 # legenda que a leitura não achou: caixa do detector
+        c = (e.get("centros") or {}).get(str(nl))
+        if c is not None:
+            e["cy"] = float(c)
+    e["cy"] += float(e.get("cy_ajuste", 0))
+    cx_ = (b.get("estilo") or {}).get("caixa")
+    if cx_ and cx_.get("tipo") == "solida" and not e.get("sem_caixa"):
+        e["caixa"] = cx_
+        e["contorno"] = 0
         e["sombra"] = False
+        if cx_.get("ret"):
+            e["largura_max"] = max(60.0, (cx_["ret"][2] - cx_["ret"][0]) - 0.5 * e["tamanho"])
+            e["cx"] = (cx_["ret"][0] + cx_["ret"][2]) / 2
     e.update(r.get("ajuste", {}))
     return e
 
@@ -1774,6 +2291,20 @@ def codificador(W, H, fps_f):
     return ["libx264", "-crf", "18", "-preset", "veryfast"]
 
 
+def _opcao_filtro_em_arquivo():
+    """Como passar o filtro por arquivo: "-/filter_complex" no FFmpeg 7 em
+    diante (o da skill é o 7.1); "-filter_complex_script" nos anteriores."""
+    try:
+        import re
+        r = run(["ffmpeg", "-version"], capture_output=True, text=True)
+        m = re.search(r"ffmpeg version n?(\d+)\.", r.stdout or "")
+        if m and int(m.group(1)) < 7:
+            return ["-filter_complex_script"]
+    except Exception:
+        pass
+    return ["-/filter_complex"]
+
+
 def _dur(p):
     r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
             capture_output=True, text=True)
@@ -1846,36 +2377,84 @@ def cmd_montar(a):
     if capdir.exists():
         shutil.rmtree(capdir, ignore_errors=True)
     capdir.mkdir(parents=True, exist_ok=True)
+    fps_ = float(P["fps"])
+    qd_ = lambda t: int(round(t * fps_))
+    # Onde o quadro é REALMENTE o vídeo novo (em quadros). A legenda refeita
+    # entra ali sem apagar nada (o vídeo novo não tem legenda). Fora dali o
+    # quadro é o original, com a legenda antiga gravada: só mexe quando ela
+    # mostra o nome antigo — apaga e escreve a nova. Cena de pote que ficou sem
+    # vídeo aprovado é quadro original: escrever por cima dava legenda dobrada.
+    cob = []
+    for b in sorted(brolls, key=lambda b: b["t0"]):
+        f0, f1 = qd_(b["t0"]), qd_(b["t1"])
+        if cob and f0 <= cob[-1][1]:
+            cob[-1][1] = max(cob[-1][1], f1)
+        elif f1 > f0:
+            cob.append([f0, f1])
+
+    def partes(f0, f1):
+        dentro, fora, t = [], [], f0
+        for c0, c1 in cob:
+            a0, a1 = max(f0, c0), min(f1, c1)
+            if a1 <= a0:
+                continue
+            if a0 > t:
+                fora.append((t, a0))
+            dentro.append((a0, a1)); t = max(t, a1)
+        if t < f1:
+            fora.append((t, f1))
+        return dentro, fora
     pngs, capas = [], []
+    cont_ = int((L.get("estilo") or {}).get("contorno", 6) or 6)
+    tam_ = int((L.get("estilo") or {}).get("tamanho", 72) or 72)
     for k, r in enumerate(L.get("render", [])):
         if r.get("desligado") or not r.get("texto"):
             continue
+        mudou = r.get("mudou", r["texto"] != r.get("original"))
+        dentro, fora = partes(qd_(r["t0"]), qd_(r["t1"]))
+        if not mudou:
+            fora = []                        # legenda original igual: já está na imagem
+        if not dentro and not fora:
+            continue
+        b = L["blocos"][r["bloco"]]
+        cx = (b.get("estilo") or {}).get("caixa")
+        solida = bool(cx and cx.get("tipo") == "solida" and cx.get("ret"))
         e = estilo_do_bloco(L, r)
         png = capdir / f"L{k:04d}_{int(r['t0'] * 100)}.png"
-        render_legenda(r.get("linhas") or r["texto"], e, W, H, png)
-        pngs.append({"file": str(png), "t0": r["t0"], "t1": r["t1"]})
-        if r.get("cobrir"):
-            b = L["blocos"][r["bloco"]]
-            x0, y0, x1, y1 = b["box"]
-            m = int(H * 0.01)
-            capas.append({"t0": r["t0"], "t1": r["t1"], "box": [max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)],
-                          "caixa": b["estilo"]["caixa"]})
-    # legenda antiga FORA das cenas de pote: placa limpa (letras apagadas uma a uma)
+        if dentro:
+            render_legenda(r.get("linhas") or r["texto"], e, W, H, png)
+            pngs += [{"file": str(png), "t0": a0 / fps_, "t1": a1 / fps_} for a0, a1 in dentro]
+        if fora:
+            png_f = png
+            if solida or not dentro:         # a caixa original continua na imagem: só o texto
+                png_f = capdir / f"L{k:04d}_{int(r['t0'] * 100)}_s.png"
+                render_legenda(r.get("linhas") or r["texto"], dict(e, caixa_pronta=True), W, H, png_f)
+            pngs += [{"file": str(png_f), "t0": a0 / fps_, "t1": a1 / fps_} for a0, a1 in fora]
+            x0, y0, x1, y1 = b.get("cap_box") or b["box"]
+            if not solida and b.get("apagar_box"):
+                x0, y0, x1, y1 = b["apagar_box"]
+            m = cont_ + max(3, tam_ // 14) + 8
+            if solida:
+                rx0, ry0, rx1, ry1 = cx["ret"]
+                cbox = [max(rx0 + 3, x0 - m), max(ry0 + 3, y0 - m), min(rx1 - 3, x1 + m), min(ry1 - 3, y1 + m)]
+            else:
+                cbox = [max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)]
+            capas += [{"t0": a0 / fps_, "t1": a1 / fps_, "f0": a0, "f1": a1, "box": [int(v) for v in cbox],
+                       "caixa": cx if solida else None} for a0, a1 in fora]
+    # legenda antiga FORA das cenas de pote: placa limpa (clipe do vídeo original
+    # com a legenda apagada) — também vai para o XML do Premiere
     placas, capas_caixa = [], []
-    fps_ = float(P["fps"])
-    cont_ = int((L.get("estilo") or {}).get("contorno", 6) or 6)
     for i, c in enumerate(capas):
         cx = c.get("caixa")
-        if cx and cx.get("tipo") == "solida":
-            capas_caixa.append(c)                    # caixa de cor chapada: repinta a caixa
-            continue
-        f0_, f1_ = int(round(c["t0"] * fps_)), int(round(c["t1"] * fps_))
+        f0_, f1_ = c["f0"], c["f1"]
         if f1_ <= f0_:
             continue
-        prog(0.02 + 0.02 * i / max(1, len(capas)), "apagando a legenda antiga letra por letra")
-        dst = proj / "placas" / f"placa_{f0_}_{f1_}.mp4"
+        prog(0.02 + 0.02 * i / max(1, len(capas)), "apagando a legenda antiga")
+        bx = c["box"]
+        dst = proj / "placas" / f"placa3_{f0_}_{f1_}_{bx[0]}_{bx[1]}_{bx[2]}_{bx[3]}.mp4"
         try:
-            if dst.exists() or compor_placa(video, fps_, f0_, f1_, c["box"], W, H, cont_, dst):
+            if dst.exists() or compor_placa(video, fps_, f0_, f1_, bx, W, H, cont_, dst,
+                                            cor=cx["cor"] if cx else None, tam=tam_):
                 placas.append({"file": str(dst), "t0": f0_ / fps_, "t1": f1_ / fps_, "ss": 0.0,
                                "nome": "legenda", "rotulo": "LEGENDA LIMPA"})
             else:
@@ -1963,7 +2542,7 @@ def cmd_montar(a):
     fs.write_text(";\n".join(f), encoding="utf-8")
     enc = codificador(W, H, fps_f)
     print(f"  codificador: {enc[0]}", flush=True)
-    args += ["-/filter_complex", fs.name, "-map", f"[{last}]", "-map", "1:a", "-c:v", *enc,
+    args += [*_opcao_filtro_em_arquivo(), fs.name, "-map", f"[{last}]", "-map", "1:a", "-c:v", *enc,
              "-pix_fmt", "yuv420p", "-r", fps_f, "-c:a", "aac", "-b:a", "320k",
              "-shortest", "-movflags", "+faststart", tmp]
     prog(0.05, f"montando: {n_brolls} trechos de pote, {len(pngs)} legendas, "
@@ -2065,7 +2644,8 @@ def _audio_mono(proj, audio):
 
 
 def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome, proj=None):
-    """Premiere (xmeml v4): V1 original cortado nas trocas de fala, V2 b-rolls, V3 legendas novas,
+    """Premiere (xmeml v4): V1 original cortado nas trocas de fala, V2 vídeos de pote,
+    V3 placas de legenda limpa (legenda antiga apagada), V4 legendas novas,
     A1 áudio novo numa trilha só, mono (pedido do usuário: antes eram duas
     trilhas, A1 e A2, uma para cada canal); trocas de fala em rosa com marcadores."""
     import urllib.parse
@@ -2124,27 +2704,55 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome, proj=None):
         return body + links + f"<labels><label2>{lb}</label2></labels></clipitem>"
     v1 = "".join(clip("v", i, a_, b_, nm, lb) for i, ((a_, b_, _), (nm, lb)) in enumerate(zip(pieces, nomes)))
     a1 = "".join(clip("a", i, a_, b_, nm, lb, 1) for i, ((a_, b_, _), (nm, lb)) in enumerate(zip(pieces, nomes)))
-    v2, seen, emit = "", {}, set()
-    for i, br in enumerate(brolls):
-        f0, f1 = int(round(br["t0"] * FPS)), int(round(br["t1"] * FPS))
-        fd = int(math.floor(_dur(br["file"]) * FPS)); s0 = int(round(br.get("ss", 0) * FPS))
-        f1 = min(f1, f0 + fd - s0)
-        arq = _midia_xml(proj, br["file"])
-        fid = seen.setdefault(arq, f"file-b{len(seen)}")
-        if fid in emit:
-            fx = f'<file id="{fid}"/>'
-        else:
-            emit.add(fid)
-            fx = (f'<file id="{fid}"><name>{escape(os.path.basename(arq))}</name><pathurl>{url(arq)}</pathurl>{rate}'
-                  f"<duration>{fd}</duration><media><video>{vchar}</video></media></file>")
-        v2 += (f'<clipitem id="b-{i}"><name>{escape(br.get("rotulo") or ("POTE " + br["nome"]))}</name><enabled>TRUE</enabled><duration>{fd}</duration>{rate}'
-               f"<start>{f0}</start><end>{f1}</end><in>{s0}</in><out>{s0 + f1 - f0}</out>{fx}"
-               f"<labels><label2>Mango</label2></labels></clipitem>")
+    # Cada trilha recebe os clipes já sem sobreposição: dois clipes na mesma
+    # trilha, um em cima do outro, não existem no Premiere (ele importa um
+    # deles cortado ou empilha errado). Vídeos de pote na V2, placas de legenda
+    # limpa na V3, legendas novas na V4.
+    def trilha(itens):
+        """[(f0, f1, dados)] em ordem, sem sobreposição: o que começa depois corta o anterior."""
+        out = []
+        for f0, f1, d in sorted(itens, key=lambda x: (x[0], x[1])):
+            f0, f1 = max(0, f0), min(TOTAL, f1)
+            if f1 <= f0:
+                continue
+            if out and f0 < out[-1][1]:
+                print(f"  XML: dois clipes se sobrepunham em {f0 / FPS:.2f}s na mesma trilha: "
+                      "o primeiro foi cortado", flush=True)
+                out[-1][1] = f0
+                if out[-1][1] <= out[-1][0]:
+                    out.pop()
+            out.append([f0, f1, d])
+        return out
+    seen, emit = {}, set()
+
+    def clipes_video(lista, prefixo):
+        nonlocal seen, emit
+        itens = []
+        for br in lista:
+            f0, f1 = int(round(br["t0"] * FPS)), int(round(br["t1"] * FPS))
+            fd = int(math.floor(_dur(br["file"]) * FPS)); s0 = int(round(br.get("ss", 0) * FPS))
+            f1 = min(f1, f0 + fd - s0)
+            itens.append((f0, f1, (br, fd, s0)))
+        x = ""
+        for i, (f0, f1, (br, fd, s0)) in enumerate(trilha(itens)):
+            arq = _midia_xml(proj, br["file"])
+            fid = seen.setdefault(arq, f"file-b{len(seen)}")
+            if fid in emit:
+                fx = f'<file id="{fid}"/>'
+            else:
+                emit.add(fid)
+                fx = (f'<file id="{fid}"><name>{escape(os.path.basename(arq))}</name><pathurl>{url(arq)}</pathurl>{rate}'
+                      f"<duration>{fd}</duration><media><video>{vchar}</video></media></file>")
+            ini = s0 + (f0 - int(round(br["t0"] * FPS)))
+            x += (f'<clipitem id="{prefixo}-{i}"><name>{escape(br.get("rotulo") or ("POTE " + br["nome"]))}</name><enabled>TRUE</enabled><duration>{fd}</duration>{rate}'
+                  f"<start>{f0}</start><end>{f1}</end><in>{ini}</in><out>{ini + f1 - f0}</out>{fx}"
+                  f"<labels><label2>{'Mango' if prefixo == 'b' else 'Forest'}</label2></labels></clipitem>")
+        return x
+    v2 = clipes_video([br for br in brolls if br.get("nome") != "legenda"], "b")
+    vp = clipes_video([br for br in brolls if br.get("nome") == "legenda"], "l")
     v3 = ""
-    for i, pg in enumerate(pngs):
-        f0, f1 = int(round(pg["t0"] * FPS)), int(round(pg["t1"] * FPS))
-        if f1 <= f0:
-            continue
+    caps = trilha([(int(round(pg["t0"] * FPS)), int(round(pg["t1"] * FPS)), pg) for pg in pngs])
+    for i, (f0, f1, pg) in enumerate(caps):
         fx = (f'<file id="file-p{i}"><name>{escape(os.path.basename(pg["file"]))}</name><pathurl>{url(pg["file"])}</pathurl>{rate}'
               f"<duration>{f1 - f0}</duration><media><video>{vchar}</video></media></file>")
         v3 += (f'<clipitem id="c-{i}"><name>{escape(os.path.basename(pg["file"]))}</name><enabled>TRUE</enabled><duration>{f1 - f0}</duration>{rate}'
@@ -2159,11 +2767,77 @@ def escrever_xml(P, brolls, pngs, work, audio, out_xml, nome, proj=None):
            f'<sequence id="seq-1"><name>{escape(nome)}</name><duration>{TOTAL}</duration>{rate}'
            f"<timecode>{rate}<string>00:00:00:00</string><frame>0</frame>"
            f"<displayformat>NDF</displayformat></timecode>{markers}<media><video><format>{vchar}</format>"
-           f"<track>{v1}</track><track>{v2}</track><track>{v3}</track></video>"
+           f"<track>{v1}</track><track>{v2}</track><track>{vp}</track><track>{v3}</track></video>"
            "<audio><numOutputChannels>1</numOutputChannels><format><samplecharacteristics><depth>24</depth>"
            f"<samplerate>{sr_a}</samplerate></samplecharacteristics></format>"
            f"<track>{a1}<outputchannelindex>1</outputchannelindex></track></audio></media></sequence></xmeml>\n")
     Path(out_xml).write_text(xml, encoding="utf-8")
+
+
+def medir_movimento(video, t0, t1, W, H):
+    """Como a câmera se mexe no trecho ORIGINAL (para o vídeo novo repetir o
+    mesmo movimento em vez de um movimento inventado). Compara o começo e o
+    fim da cena: quanto a imagem cresceu (zoom), para onde andou e quanto da
+    cena se mexe por conta própria. Devolve None quando não dá para medir."""
+    import cv2
+    dur = float(t1) - float(t0)
+    if dur < 0.8:
+        return None
+    folga = min(0.2, dur * 0.12)
+    a_, b_ = t0 + folga, t1 - folga
+    lw = 360; lh = int(round(lw * H / W / 2)) * 2
+    n = 7
+    qs = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in
+          frames(video, n / max(0.2, b_ - a_), lw, lh, ss=a_, t=b_ - a_)]
+    if len(qs) < 3:
+        return None
+    masc = np.full((lh, lw), 255, np.uint8)
+    masc[int(lh * 0.60):int(lh * 0.95)] = 0             # faixa da legenda: muda sozinha
+    orb = cv2.ORB_create(nfeatures=900)
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+
+    def transf(x, y):
+        ka, da = orb.detectAndCompute(x, masc); kb, db = orb.detectAndCompute(y, masc)
+        if da is None or db is None or len(ka) < 25 or len(kb) < 25:
+            return None
+        bons = [m[0] for m in bf.knnMatch(da, db, k=2)
+                if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+        if len(bons) < 20:
+            return None
+        pa = np.float32([ka[m.queryIdx].pt for m in bons]); pb = np.float32([kb[m.trainIdx].pt for m in bons])
+        M, inl = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC, ransacReprojThreshold=2.0)
+        if M is None or inl is None or int(inl.sum()) < 16 or inl.mean() < 0.45:
+            return None
+        return M
+
+    def ler(M):
+        esc = math.hypot(M[0, 0], M[1, 0])
+        rot = math.degrees(math.atan2(M[1, 0], M[0, 0]))
+        c = np.array([lw / 2, lh / 2])
+        c2 = M[:, :2] @ c + M[:, 2]
+        return esc, rot, float((c2[0] - c[0]) / lw), float((c2[1] - c[1]) / lh)
+
+    M = transf(qs[0], qs[-1])
+    k = dur / max(0.2, b_ - a_)                         # do trecho medido para a cena inteira
+    res = {"ok": False, "dur": round(dur, 2)}
+    if M is not None:
+        esc, rot, dx, dy = ler(M)
+        if abs(rot) < 2.5 and 0.6 < esc < 1.6:
+            res.update(ok=True, zoom=round((esc - 1) * 100 * k, 1), dx=round(dx * 100 * k, 1),
+                       dy=round(dy * 100 * k, 1))
+            # o movimento é contínuo? (metade do caminho na metade do tempo)
+            Mm = transf(qs[0], qs[len(qs) // 2])
+            if Mm is not None:
+                res["zoom_meio"] = round((ler(Mm)[0] - 1) * 100 * k, 1)
+    # quanto a cena se mexe além da câmera (gente falando, mão, esteira)
+    try:
+        base = qs[0] if M is None or not res["ok"] else cv2.warpAffine(qs[0], M, (lw, lh), borderValue=0)
+        val = (masc > 0) & (base > 0)
+        d = cv2.absdiff(cv2.GaussianBlur(base, (0, 0), 1.5), cv2.GaussianBlur(qs[-1], (0, 0), 1.5))
+        res["mexe"] = round(float((d[val] > 20).mean()), 3) if val.sum() > 500 else None
+    except Exception:
+        res["mexe"] = None
+    return res
 
 
 def cmd_quadros(a):
@@ -2198,6 +2872,12 @@ def cmd_quadros(a):
         durs = [b - a for a, b in seq]
         out[g] = {"quadro": str(d / "orig.png"), "t": round(t, 3), "planos": len(durs),
                   "maior": round(max(durs), 2), "total": round(sum(durs), 2)}
+        try:
+            mov = medir_movimento(P["video"], p["t0"], p["t1"], P["w"], P["h"])
+            if mov:
+                out[g]["mov"] = mov
+        except Exception as e:
+            print(f"  {g}: não deu para medir o movimento da cena ({str(e)[:80]})", flush=True)
         prog((i + 1) / len(grupos), f"quadro {g}")
     save_json(proj / "quadros.json", out)
     print(f"OK grupos={len(out)}", flush=True)
@@ -2211,6 +2891,8 @@ def main():
     d.add_argument("--video", required=True)
     d.add_argument("--refs", nargs="+", required=True)
     d.add_argument("--proj", required=True)
+    d.add_argument("--reuso", default="parecida", choices=["parecida", "igual", "nao"],
+                   help="cenas repetidas: reaproveitar as parecidas (padrão), só as idênticas, ou não agrupar")
     q = sub.add_parser("quadros")
     q.add_argument("--proj", required=True)
     l = sub.add_parser("legendas")

@@ -26,7 +26,9 @@ import soundfile as sf
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backends
 
-SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# VSL_SKILL_HOME: o app roda estes scripts da pasta DELE; o ambiente e o
+# FFmpeg privado continuam na pasta da skill
+SKILL = os.environ.get("VSL_SKILL_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENV_PY = os.path.join(SKILL, ".venv", "bin", "python")
 MODEL = os.path.expanduser("~/.cache/whisper-models/ggml-large-v3-turbo.bin")
 
@@ -244,10 +246,68 @@ def cmd_refine(a):
             out[i] = (out[i][0], mid, out[i][2])
             out[i+1] = (mid, out[i+1][1], out[i+1][2])
 
+    # (na passada "realinhar" os locutores já foram contados pelos números
+    # dos segmentos: renumerar ali trocaria a voz das frases)
+    n_ref = 0
+    if not getattr(a, "realinhar", False):
+        out, n_ref = _repartir_emendados(out, words)
+    if n_ref:
+        print(f"  {n_ref} trecho(s) que o transcritor emendou numa frase só "
+              "foram repartidos em frases pelas palavras faladas")
+        try:
+            with open(wd(a.work, "transcript.txt"), "w", encoding="utf-8") as f:
+                for _, _, t in out: f.write(t + "\n")
+        except OSError:
+            pass
     write_srt(wd(a.work, "transcript.srt"), out)
     print(f"  {moved} de {len(segs)} segmentos reajustados ({big} com mudança > 0.5s)")
     if rej: print(f"  {rej} ajuste(s) recusados por serem grandes demais (casamento errado)")
     print("\nRode plan de novo — as janelas mudaram.")
+
+
+def _repartir_emendados(segs, words, max_dur=11.0, limite=14.0):
+    """segs = [(início, fim, texto)], words = [(palavra, t0, t1)].
+
+    O transcritor às vezes emenda minutos de fala num segmento só, sem
+    pontuação e com palavra inventada no meio (numa VSL real: 93 s, 62 s e
+    228 s; 13 menções do produto estavam ali dentro). Frase desse tamanho não
+    dá para regravar — era "pulada" e ficava com o nome antigo no áudio.
+
+    Aqui todo segmento mais longo que `limite` é refeito com as palavras da
+    transcrição palavra por palavra (que tem pontuação e tempo certo) e
+    repartido em frases de até `max_dur` segundos: no ponto final quando
+    existe, senão na maior pausa. Devolve (segmentos, quantos foram refeitos)."""
+    out, n = [], 0
+    fim_frase = lambda w: w.rstrip('"”’\')').endswith((".", "?", "!"))
+    for st, en, t in segs:
+        if en - st <= limite:
+            out.append((st, en, t)); continue
+        ws = [w for w in words if st - 0.05 <= (w[1] + w[2]) / 2 <= en + 0.05]
+        if len(ws) < 4:
+            out.append((st, en, t)); continue
+        # 1) frases pela pontuação
+        frases, cur = [], []
+        for w in ws:
+            cur.append(w)
+            if fim_frase(str(w[0])) and cur[-1][2] - cur[0][1] >= 0.8:
+                frases.append(cur); cur = []
+        if cur:
+            frases.append(cur)
+        # 2) frase ainda longa: corta na maior pausa (ou no meio), até caber
+        pend, curtas = list(frases), []
+        while pend:
+            f = pend.pop(0)
+            if f[-1][2] - f[0][1] <= max_dur or len(f) < 4:
+                curtas.append(f); continue
+            a_, b_ = len(f) // 4, len(f) - len(f) // 4
+            k = max(range(max(1, a_), max(2, b_)), key=lambda i: (
+                f[i][1] - f[i - 1][2] + (0.25 if str(f[i - 1][0]).endswith((",", ";", ":")) else 0.0)))
+            pend[:0] = [f[:k], f[k:]]
+        novos = [(float(f[0][1]), float(f[-1][2]), " ".join(str(w[0]) for w in f)) for f in curtas if f]
+        if len(novos) < 2:
+            out.append((st, en, t)); continue
+        out += novos; n += 1
+    return out, n
 
 
 def cmd_retempo(a):
@@ -685,10 +745,33 @@ def _fold(s):
                    if unicodedata.category(c) != "Mn")
 
 def _apply_swaps(text, cfg):
+    # O nome inteiro primeiro, tolerando o jeito que o transcritor escreve
+    # ("Sentinel Honeypeak", "sentinel honey peek", "Sentinel Honey. Keep"):
+    # com o regex sozinho, "Sentinel Honey" era trocado e sobrava o "peek" —
+    # a frase regravada saía "Honey Jell Power peek" — ou a menção nem era
+    # vista e ficava com o nome antigo no áudio.
+    try:
+        import legtexto
+        text = legtexto.trocar_nomes([text], cfg.get("terms", []))[0][0]
+    except Exception:
+        pass
     for r in cfg.get("terms", []) + cfg.get("grammar", []):
         text = re.sub(r["find"], r["replace"], text,
                       flags=re.I if r.get("ignorecase") else 0)
     return text
+
+
+def _sobras_do_nome(texto, cfg):
+    """Menções do nome antigo que continuam num texto: [trecho]."""
+    try:
+        import legtexto
+        return legtexto.sobras_do_nome(texto, cfg.get("terms", []))
+    except Exception:
+        out = []
+        for r in cfg.get("terms", []):
+            for m in re.finditer(r["find"], texto, re.I if r.get("ignorecase") else 0):
+                out.append(texto[max(0, m.start()-30):m.end()+30].replace("\n", " "))
+        return out
 
 def _syllables(t):
     n = 0
@@ -921,6 +1004,19 @@ def cmd_plan(a):
     save(a.work, "units.json", out)
     with open(wd(a.work, "script_final.txt"), "w", encoding="utf-8") as f:
         for _, _, _, t in new: f.write(t+"\n")
+    # NENHUMA menção do nome antigo pode ficar para trás sem aviso. Sobra
+    # quando a frase foi "pulada" (line_overrides igual ao original) — o app
+    # mostra esta lista em vermelho e o relatório final repete.
+    sobras = []
+    for n_, st_, en_, t_ in new:
+        for tr in _sobras_do_nome(t_, cfg):
+            sobras.append({"seg": n_, "t": round(st_, 2), "trecho": tr})
+    save(a.work, "sobras_nome.json", sobras)
+    if sobras:
+        print(f"\n  ATENÇÃO: {len(sobras)} menção(ões) do nome antigo CONTINUAM no roteiro "
+              "(frases mantidas com o áudio original):")
+        for sb in sobras[:12]:
+            print(f"    {int(sb['t']//60)}:{sb['t']%60:04.1f}  …{sb['trecho']}…")
     write_srt(wd(a.work, "script_final.srt"), [(s, e, t) for _, s, e, t in new])
 
     lines = [f"# Plano de troca\n",
